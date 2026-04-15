@@ -1,0 +1,915 @@
+# forms_engine/views.py
+import logging
+from io import BytesIO
+
+import requests
+from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.db import transaction
+from django.http import FileResponse
+from django.utils import timezone
+
+from rest_framework import permissions, status, viewsets
+from rest_framework.decorators import action
+from rest_framework.exceptions import ValidationError
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from .models import (
+    FieldDefinition,
+    FormAsset,
+    FormAssignment,
+    FormPack,
+    FormPackItem,
+    FormResponse,
+    FormTemplate,
+    FormTemplateVersion,
+    FormWorkflowAction,
+    FormWorkflowStep,
+)
+from .pdf_exporter import render_form_response_pdf
+from .serializers import (
+    FieldDefinitionSerializer,
+    FormAssetSerializer,
+    FormAssignmentSerializer,
+    FormPackItemSerializer,
+    FormPackSerializer,
+    FormResponseSerializer,
+    FormTemplateSerializer,
+    FormTemplateVersionSerializer,
+)
+
+logger = logging.getLogger(__name__)
+User = get_user_model()
+
+# -----------------------------
+# Helpers: roles
+# -----------------------------
+
+
+def get_user_role_codes(user):
+    """
+    Current user ke role codes list (UPPERCASE) return karo.
+
+    Supports:
+    - user.roles = ["CHECKER", "MAKER"]  (list/JSON)
+    - user.role = "CHECKER"             (CharField)
+    - user.groups names
+    """
+    if not user or not getattr(user, "is_authenticated", False):
+        return []
+
+    codes = set()
+
+    # 1) JSON/list roles
+    roles_attr = getattr(user, "roles", None)
+    if isinstance(roles_attr, (list, tuple, set)):
+        for r in roles_attr:
+            if r:
+                codes.add(str(r).upper())
+
+    # 2) single role field
+    single_role = getattr(user, "role", None)
+    if isinstance(single_role, str) and single_role:
+        codes.add(single_role.upper())
+    elif getattr(single_role, "code", None):
+        codes.add(str(single_role.code).upper())
+
+    # 3) groups fallback
+    try:
+        for g in getattr(user, "groups", []).all():
+            name = getattr(g, "name", None)
+            if name:
+                codes.add(str(name).upper())
+    except Exception:
+        pass
+
+    return list(codes)
+
+
+def _extract_jwt_payload(request):
+    """
+    request.auth can be:
+    - dict-like
+    - SimpleJWT token with .payload
+    - None
+    """
+    raw = getattr(request, "auth", None)
+    try:
+        if isinstance(raw, dict):
+            return raw or {}
+        payload = getattr(raw, "payload", None)
+        if isinstance(payload, dict):
+            return payload or {}
+    except Exception:
+        pass
+    return {}
+
+
+def _get_user_roles_from_request(request, project_id_int=None):
+    """
+    Roles from:
+    - JWT payload "roles": [...]
+    - JWT payload "accesses": [{project_id, roles:[...]}]
+    - DB fallback get_user_role_codes
+    """
+    payload = _extract_jwt_payload(request)
+
+    roles = set()
+
+    # top-level roles
+    for r in payload.get("roles") or []:
+        if r:
+            roles.add(str(r).upper())
+
+    # project-scoped roles
+    for acc in payload.get("accesses") or []:
+        if not isinstance(acc, dict):
+            continue
+        acc_pid = acc.get("project_id", None)
+        acc_roles = acc.get("roles") or []
+        if acc_pid is None or (project_id_int is not None and acc_pid == project_id_int):
+            for r in acc_roles:
+                if r:
+                    roles.add(str(r).upper())
+
+    # DB fallback
+    for r in get_user_role_codes(getattr(request, "user", None)) or []:
+        if r:
+            roles.add(str(r).upper())
+
+    return roles
+
+
+# -----------------------------
+# Helpers: Stage unlock (from checklists mini-dashboard + projects stage info)
+# -----------------------------
+
+
+def _get_header_auth(request):
+    """
+    Forward Authorization header to other services (same token).
+    """
+    auth = request.META.get("HTTP_AUTHORIZATION")
+    return {"Authorization": auth} if auth else {}
+
+
+def _get_base_url(name, default):
+    v = getattr(settings, name, None)
+    if v:
+        return str(v).rstrip("/")
+    return default.rstrip("/")
+
+
+def _fetch_json(url, headers=None, timeout=8):
+    r = requests.get(url, headers=headers or {}, timeout=timeout)
+    r.raise_for_status()
+    return r.json()
+
+
+def _fetch_stage_unlock_global(request, project_id_int):
+    """
+    Calls:
+      GET {CHECKLISTS_MINI_DASHBOARD_URL}?project_id={id}
+    Expected:
+      stage_unlock.global.latest_reached_stage_id
+      stage_unlock.global.reached_stage_ids
+    """
+    # You can set either:
+    # - CHECKLISTS_MINI_DASHBOARD_URL = "https://konstruct.world/checklists/stats/mini-dashboard/"
+    # OR
+    # - KONSTRUCT_BASE_URL = "https://konstruct.world"  (fallback)
+    base = _get_base_url("KONSTRUCT_BASE_URL", "https://konstruct.world")
+    mini_url = getattr(
+        settings,
+        "CHECKLISTS_MINI_DASHBOARD_URL",
+        f"{base}/checklists/stats/mini-dashboard/",
+    )
+    mini_url = str(mini_url).rstrip("/")
+
+    url = f"{mini_url}/?project_id={int(project_id_int)}"
+    headers = _get_header_auth(request)
+
+    data = _fetch_json(url, headers=headers, timeout=8) or {}
+    stage_unlock = (data.get("stage_unlock") or {}).get("global") or {}
+
+    reached_stage_ids = stage_unlock.get("reached_stage_ids") or []
+    current_stage_ids = stage_unlock.get("current_stage_ids") or []
+    latest_reached_stage_id = stage_unlock.get("latest_reached_stage_id")
+    latest_current_stage_id = stage_unlock.get("latest_current_stage_id")
+
+    def _safe_int_list(xs):
+        out = []
+        for x in xs or []:
+            try:
+                out.append(int(x))
+            except Exception:
+                continue
+        return out
+
+    def _safe_int(x):
+        try:
+            return int(x)
+        except Exception:
+            return None
+
+    return {
+        "raw": stage_unlock,
+        "reached_stage_ids": set(_safe_int_list(reached_stage_ids)),
+        "current_stage_ids": set(_safe_int_list(current_stage_ids)),
+        "latest_reached_stage_id": _safe_int(latest_reached_stage_id),
+        "latest_current_stage_id": _safe_int(latest_current_stage_id),
+    }
+
+
+def _fetch_stage_sequence(request, stage_id_int):
+    """
+    Calls:
+      GET {KONSTRUCT_BASE_URL}/projects/stages/{stage_id}/info/
+    Returns stage_sequence
+    """
+    base = _get_base_url("KONSTRUCT_BASE_URL", "https://konstruct.world")
+    url = f"{base}/projects/stages/{int(stage_id_int)}/info/"
+    headers = _get_header_auth(request)
+    data = _fetch_json(url, headers=headers, timeout=8) or {}
+    try:
+        return int(data.get("stage_sequence"))
+    except Exception:
+        return None
+
+
+def _build_unlock_context(request, project_id_int):
+    """
+    returns:
+      {
+        "ok": bool,
+        "max_reached_sequence": int|None,
+        "reached_stage_ids": set(int),
+        "stage_id_to_sequence": {stage_id: seq},
+        "error": str|None,
+      }
+    """
+    try:
+        unlock = _fetch_stage_unlock_global(request, project_id_int)
+        reached_ids = unlock["reached_stage_ids"]
+
+        stage_id_to_seq = {}
+        seqs = []
+        for sid in sorted(reached_ids):
+            seq = _fetch_stage_sequence(request, sid)
+            if seq is not None:
+                stage_id_to_seq[sid] = seq
+                seqs.append(seq)
+
+        max_seq = max(seqs) if seqs else None
+
+        return {
+            "ok": True,
+            "max_reached_sequence": max_seq,
+            "reached_stage_ids": reached_ids,
+            "stage_id_to_sequence": stage_id_to_seq,
+            "latest_reached_stage_id": unlock.get("latest_reached_stage_id"),
+            "error": None,
+        }
+    except Exception as exc:
+        logger.warning("unlock_context failed project_id=%s err=%s", project_id_int, exc)
+        return {
+            "ok": False,
+            "max_reached_sequence": None,
+            "reached_stage_ids": set(),
+            "stage_id_to_sequence": {},
+            "latest_reached_stage_id": None,
+            "error": str(exc),
+        }
+
+
+def _parse_stage_gate(gate):
+    """
+    Supports many shapes:
+      - None / {} / ""  => no gate
+      - int             => min_stage_sequence
+      - {"min_stage_sequence": 2}
+      - {"stage_sequence": 2}
+      - {"min_stage_id": 235}
+      - {"stage_id": 235}
+    Returns:
+      ("NONE", None) OR ("SEQ", int) OR ("STAGE_ID", int)
+    """
+    if gate in (None, "", [], {}):
+        return ("NONE", None)
+
+    # direct int = min sequence
+    if isinstance(gate, int):
+        return ("SEQ", gate)
+
+    # numeric string
+    if isinstance(gate, str):
+        s = gate.strip()
+        if s.isdigit():
+            return ("SEQ", int(s))
+        return ("NONE", None)
+
+    if isinstance(gate, dict):
+        # sequence keys
+        for k in ("min_stage_sequence", "min_sequence", "stage_sequence", "sequence"):
+            if k in gate and gate.get(k) not in (None, "", [], {}):
+                try:
+                    return ("SEQ", int(gate.get(k)))
+                except Exception:
+                    pass
+
+        # stage id keys
+        for k in ("min_stage_id", "stage_id"):
+            if k in gate and gate.get(k) not in (None, "", [], {}):
+                try:
+                    return ("STAGE_ID", int(gate.get(k)))
+                except Exception:
+                    pass
+
+    return ("NONE", None)
+
+
+def _is_unlocked_by_gate(gate, unlock_ctx):
+    """
+    Returns (is_unlocked: bool, reason: str)
+    """
+    gate_type, gate_val = _parse_stage_gate(gate)
+
+    if gate_type == "NONE":
+        return (True, "no_gate")
+
+    # if unlock data failed, don't hard-block (frontend can still decide)
+    if not unlock_ctx.get("ok"):
+        return (True, "unlock_state_unavailable")
+
+    if gate_type == "STAGE_ID":
+        reached = unlock_ctx.get("reached_stage_ids") or set()
+        if gate_val in reached:
+            return (True, "reached_stage_id")
+        # fallback: compare by sequences if possible
+        seq = unlock_ctx.get("stage_id_to_sequence", {}).get(gate_val)
+        max_seq = unlock_ctx.get("max_reached_sequence")
+        if seq is not None and max_seq is not None and seq <= max_seq:
+            return (True, "reached_sequence_via_stage_id")
+        return (False, "stage_id_not_reached")
+
+    # gate_type == "SEQ"
+    max_seq = unlock_ctx.get("max_reached_sequence")
+    if max_seq is None:
+        return (True, "no_reached_sequence")  # treat as open if no data
+    return (bool(int(gate_val) <= int(max_seq)), "sequence_check")
+
+
+# -----------------------------
+# Permissions
+# -----------------------------
+
+
+class IsSuperAdmin(permissions.BasePermission):
+    """
+    Replace with your real superadmin check.
+    For now, treat is_staff as superadmin.
+    """
+
+    def has_permission(self, request, view):
+        return bool(request.user and request.user.is_staff)
+
+
+# -----------------------------
+# Superadmin ViewSets
+# -----------------------------
+
+
+class FormTemplateViewSet(viewsets.ModelViewSet):
+    queryset = FormTemplate.objects.all()
+    serializer_class = FormTemplateSerializer
+    permission_classes = [permissions.IsAuthenticated, IsSuperAdmin]
+
+    def perform_create(self, serializer):
+        serializer.save(created_by=self.request.user)
+
+
+class FormTemplateVersionViewSet(viewsets.ModelViewSet):
+    queryset = FormTemplateVersion.objects.select_related("template").all()
+    serializer_class = FormTemplateVersionSerializer
+    permission_classes = [permissions.IsAuthenticated, IsSuperAdmin]
+
+    def perform_create(self, serializer):
+        template = serializer.validated_data["template"]
+        last = (
+            FormTemplateVersion.objects.filter(template=template)
+            .order_by("-version")
+            .first()
+        )
+        next_version = (last.version + 1) if last else 1
+        serializer.save(version=next_version, created_by=self.request.user)
+
+
+class FormAssignmentViewSet(viewsets.ModelViewSet):
+    queryset = FormAssignment.objects.select_related(
+        "template_version", "template_version__template"
+    ).all()
+    serializer_class = FormAssignmentSerializer
+    permission_classes = [permissions.IsAuthenticated, IsSuperAdmin]
+
+
+class FieldDefinitionViewSet(viewsets.ModelViewSet):
+    queryset = FieldDefinition.objects.all()
+    serializer_class = FieldDefinitionSerializer
+    permission_classes = [permissions.IsAuthenticated, IsSuperAdmin]
+
+    def perform_create(self, serializer):
+        serializer.save(created_by=self.request.user)
+
+
+class FormAssetViewSet(viewsets.ModelViewSet):
+    queryset = FormAsset.objects.all()
+    serializer_class = FormAssetSerializer
+    permission_classes = [permissions.IsAuthenticated, IsSuperAdmin]
+
+
+class FormPackViewSet(viewsets.ModelViewSet):
+    queryset = FormPack.objects.all()
+    serializer_class = FormPackSerializer
+    permission_classes = [permissions.IsAuthenticated, IsSuperAdmin]
+
+    def perform_create(self, serializer):
+        serializer.save(created_by=self.request.user)
+
+
+class FormPackItemViewSet(viewsets.ModelViewSet):
+    queryset = FormPackItem.objects.select_related("pack", "template").all()
+    serializer_class = FormPackItemSerializer
+    permission_classes = [permissions.IsAuthenticated, IsSuperAdmin]
+
+
+# -----------------------------
+# Client/Project APIs
+# -----------------------------
+
+
+class AssignedFormsForProjectAPIView(APIView):
+    """
+    GET /api/forms/assigned/?project_id=...&usage_type=...&assignment_id=...&flat=1
+
+    - Role-based visibility (visible_to_roles)
+    - Adds unlock info per assignment (stage_gate vs mini-dashboard stage_unlock.global)
+
+    Response (default):
+    {
+      "project_id": 118,
+      "unlock_meta": {...},
+      "results": [ ... assignments ... + is_unlocked, lock_reason ]
+    }
+
+    If ?flat=1 -> returns list only (results array) for backward compatibility.
+    """
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, *args, **kwargs):
+        project_id = request.query_params.get("project_id")
+        usage_type = (request.query_params.get("usage_type") or "").strip()
+        assignment_id = request.query_params.get("assignment_id")
+        flat = (request.query_params.get("flat") or "").strip()
+
+        if not project_id:
+            raise ValidationError({"project_id": "This query param is required."})
+
+        try:
+            project_id_int = int(project_id)
+        except Exception:
+            raise ValidationError({"project_id": "Invalid project_id"})
+
+        qs = (
+            FormAssignment.objects.select_related(
+                "template_version",
+                "template_version__template",
+                "source_pack",
+            )
+            .filter(project_id=project_id_int, is_active=True)
+            .order_by("id")
+        )
+
+        if usage_type:
+            qs = qs.filter(usage_type=usage_type)
+
+        if assignment_id:
+            try:
+                qs = qs.filter(id=int(assignment_id))
+            except Exception:
+                raise ValidationError({"assignment_id": "Invalid assignment_id"})
+
+        # ---- role-based filtering ----
+        user = request.user
+        if user.is_staff:
+            assignments = list(qs)
+        else:
+            user_roles = _get_user_roles_from_request(request, project_id_int=project_id_int)
+
+            def is_visible(a: FormAssignment) -> bool:
+                allowed = a.visible_to_roles or []
+                if not allowed:
+                    return True  # public
+                allowed_upper = {str(x).upper() for x in allowed if x}
+                return any(r in allowed_upper for r in user_roles)
+
+            # If user has no roles at all, only show public forms
+            if not user_roles:
+                assignments = [a for a in qs if not (a.visible_to_roles or [])]
+            else:
+                assignments = [a for a in qs if is_visible(a)]
+
+        # ---- stage unlock context (one call) ----
+        unlock_ctx = _build_unlock_context(request, project_id_int)
+
+        ser = FormAssignmentSerializer(assignments, many=True, context={"request": request})
+        data = ser.data
+
+        # add computed unlock fields per assignment
+        # NOTE: stage_gate is in serializer already; we just compute is_unlocked
+        id_to_obj = {a.id: a for a in assignments}
+        out = []
+        for row in data:
+            a = id_to_obj.get(row.get("id"))
+            gate = getattr(a, "stage_gate", None) if a else None
+            is_unlocked, reason = _is_unlocked_by_gate(gate, unlock_ctx)
+            row["is_unlocked"] = bool(is_unlocked)
+            row["lock_reason"] = reason
+            out.append(row)
+
+        if flat == "1":
+            return Response(out)
+
+        unlock_meta = {
+            "ok": unlock_ctx.get("ok"),
+            "error": unlock_ctx.get("error"),
+            "max_reached_sequence": unlock_ctx.get("max_reached_sequence"),
+            "latest_reached_stage_id": unlock_ctx.get("latest_reached_stage_id"),
+            "reached_stage_ids": sorted(list(unlock_ctx.get("reached_stage_ids") or [])),
+            "stage_id_to_sequence": unlock_ctx.get("stage_id_to_sequence") or {},
+            "note": "Forms unlocked when (stage_gate.min_stage_sequence <= max_reached_sequence) using checklists stage_unlock.global",
+        }
+
+        return Response(
+            {
+                "project_id": project_id_int,
+                "filters": {
+                    "project_id": project_id_int,
+                    "usage_type": usage_type or None,
+                    "assignment_id": assignment_id or None,
+                },
+                "unlock_meta": unlock_meta,
+                "results": out,
+            }
+        )
+
+
+class ApplyFormPacksToProjectAPIView(APIView):
+    """
+    POST /api/forms/packs/apply-to-project/
+    body:
+    {
+      "project_id": 123,
+      "client_id": 45,          # optional
+      "pack_ids": [1, 2, 3],
+      "replace": true           # optional, default true
+    }
+
+    For each (pack, item, template):
+      - picks latest published/default FormTemplateVersion
+      - create/update FormAssignment per (project_id, template_version, usage_type)
+      - copies visible_to_roles, is_required, stage_gate from FormPackItem
+    """
+
+    permission_classes = [permissions.IsAuthenticated, IsSuperAdmin]
+
+    def post(self, request, *args, **kwargs):
+        project_id = request.data.get("project_id")
+        client_id = request.data.get("client_id")
+        pack_ids = request.data.get("pack_ids") or []
+        replace = request.data.get("replace", True)
+
+        if not project_id:
+            raise ValidationError({"project_id": "This field is required."})
+        try:
+            project_id_int = int(project_id)
+        except Exception:
+            raise ValidationError({"project_id": "Invalid project_id"})
+
+        if not isinstance(pack_ids, list) or not pack_ids:
+            raise ValidationError({"pack_ids": "Non-empty list of IDs required."})
+
+        if replace:
+            FormAssignment.objects.filter(project_id=project_id_int).delete()
+
+        packs = FormPack.objects.filter(id__in=pack_ids, is_active=True)
+        created_count = 0
+        updated_count = 0
+        skipped_no_version = 0
+
+        for pack in packs:
+            items = pack.items.select_related("template").all()
+            for item in items:
+                template = item.template
+
+                tv = (
+                    FormTemplateVersion.objects.filter(template=template, is_published=True)
+                    .order_by("-is_default_for_new_responses", "-version")
+                    .first()
+                )
+                if not tv:
+                    skipped_no_version += 1
+                    continue
+
+                usage_type = (item.usage_type or "").strip()
+
+                assignment, created = FormAssignment.objects.update_or_create(
+                    project_id=project_id_int,
+                    template_version=tv,
+                    usage_type=usage_type,
+                    defaults={
+                        "client_id": client_id,
+                        "source_pack": pack,
+                        "visible_to_roles": item.visible_to_roles or [],
+                        "stage_gate": getattr(item, "stage_gate", None) or {},
+                        "is_required": bool(item.is_required),
+                        "is_active": True,
+                    },
+                )
+                if created:
+                    created_count += 1
+                else:
+                    updated_count += 1
+
+        return Response(
+            {
+                "project_id": project_id_int,
+                "pack_ids": list(packs.values_list("id", flat=True)),
+                "created": created_count,
+                "updated": updated_count,
+                "skipped_no_published_version": skipped_no_version,
+            }
+        )
+
+
+# -----------------------------
+# Form Responses + Workflow
+# -----------------------------
+
+
+def _normalize_decision(v):
+    """
+    Model supports: NONE / ACCEPT / REJECT
+    Accept legacy: APPROVED->ACCEPT, REJECTED->REJECT
+    """
+    s = (v or "").strip().upper()
+    if s in ("", "NONE"):
+        return "NONE"
+    if s in ("ACCEPT", "APPROVED", "YES", "OK"):
+        return "ACCEPT"
+    if s in ("REJECT", "REJECTED", "NO"):
+        return "REJECT"
+    return "NONE"
+
+
+class FormResponseViewSet(viewsets.ModelViewSet):
+    """
+    Create/list/update form responses + workflow.
+
+    Filters:
+    - ?project_id=
+    - ?assignment_id=
+    - ?inbox=1         (current_owner = me)
+    - ?my_submissions=1
+    """
+
+    queryset = FormResponse.objects.select_related("template_version", "assignment").all()
+    serializer_class = FormResponseSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        p = self.request.query_params
+
+        project_id = p.get("project_id")
+        assignment_id = p.get("assignment_id")
+        inbox = p.get("inbox")
+        my_submissions = p.get("my_submissions")
+
+        if project_id:
+            qs = qs.filter(project_id=project_id)
+        if assignment_id:
+            qs = qs.filter(assignment_id=assignment_id)
+
+        if inbox:
+            qs = qs.filter(current_owner=self.request.user)
+
+        if my_submissions:
+            qs = qs.filter(submitted_by=self.request.user)
+
+        return qs.order_by("-id")
+
+    @action(detail=True, methods=["get"], url_path="export-pdf")
+    def export_pdf(self, request, pk=None):
+        """
+        GET /api/forms/responses/{id}/export-pdf/?mode=grid|list
+        """
+        resp_obj = self.get_object()
+
+        mode = (request.query_params.get("mode") or "grid").strip().lower()
+        if mode not in ("grid", "list"):
+            mode = "grid"
+
+        try:
+            pdf_bytes = render_form_response_pdf(request, resp_obj, mode=mode)
+        except Exception as exc:
+            return Response(
+                {"detail": "Failed to generate PDF", "error": str(exc)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        template = getattr(resp_obj.template_version, "template", None)
+        code = getattr(template, "code", None) or "FORM"
+        filename = f"{code}_response_{resp_obj.id}.pdf"
+
+        bio = BytesIO(pdf_bytes)
+        bio.seek(0)
+
+        file_resp = FileResponse(
+            bio,
+            as_attachment=True,
+            filename=filename,
+            content_type="application/pdf",
+        )
+        file_resp["Cache-Control"] = "no-store"
+        file_resp["Access-Control-Expose-Headers"] = "Content-Disposition"
+        return file_resp
+
+    @action(detail=True, methods=["post"], url_path="plan-flow")
+    def plan_flow(self, request, pk=None):
+        """
+        POST /api/forms/responses/{id}/plan-flow/
+        Body:
+        {
+          "participant_ids": [7, 8, 9],
+          "remark": "...",
+          "decision": "NONE|ACCEPT|REJECT",
+          "signature_url": "..."
+        }
+        """
+        resp_obj: FormResponse = self.get_object()
+
+        if resp_obj.current_owner_id != request.user.id:
+            return Response(
+                {"detail": "Only current owner can define planned flow."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        participant_ids = request.data.get("participant_ids") or []
+        if not isinstance(participant_ids, list) or not participant_ids:
+            raise ValidationError({"participant_ids": "Non-empty list of user IDs is required."})
+
+        users = list(User.objects.filter(id__in=participant_ids))
+        user_by_id = {u.id: u for u in users}
+        missing = [uid for uid in participant_ids if uid not in user_by_id]
+        if missing:
+            raise ValidationError({"participant_ids": f"Invalid user ids: {missing}"})
+
+        remark = request.data.get("remark", "") or ""
+        decision = _normalize_decision(request.data.get("decision"))
+        signature_url = request.data.get("signature_url", "") or ""
+
+        with transaction.atomic():
+            resp_obj.workflow_steps.all().delete()
+
+            order = 1
+            for uid in participant_ids:
+                FormWorkflowStep.objects.create(
+                    response=resp_obj,
+                    order=order,
+                    user=user_by_id[uid],
+                )
+                order += 1
+
+            resp_obj.participants.set(users)
+
+            first_user = user_by_id[participant_ids[0]]
+            resp_obj.flow_mode = "PLANNED"
+            resp_obj.current_owner = first_user
+            resp_obj.save(update_fields=["flow_mode", "current_owner"])
+
+            FormWorkflowAction.objects.create(
+                response=resp_obj,
+                from_user=request.user,
+                to_user=first_user,
+                action="FORWARD",
+                decision=decision,
+                remark=remark,
+                signature_url=signature_url,
+            )
+
+        return Response(self.get_serializer(resp_obj).data)
+
+    @action(detail=True, methods=["post"], url_path="forward")
+    def forward(self, request, pk=None):
+        """
+        POST /api/forms/responses/{id}/forward/
+
+        PLANNED:
+          - marks current step complete
+          - moves to next step owner
+          - if no next step -> COMPLETE (owner=None, status=SUBMITTED)
+
+        ADHOC:
+          - requires to_user_id
+        """
+        resp_obj: FormResponse = self.get_object()
+
+        if resp_obj.current_owner_id != request.user.id:
+            return Response(
+                {"detail": "Only current owner can forward this form."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        remark = request.data.get("remark", "") or ""
+        decision = _normalize_decision(request.data.get("decision"))
+        signature_url = request.data.get("signature_url", "") or ""
+
+        next_user = None
+        action_type = "FORWARD"
+
+        with transaction.atomic():
+            if resp_obj.flow_mode == "PLANNED":
+                current_step = (
+                    resp_obj.workflow_steps.filter(user=request.user, is_completed=False)
+                    .order_by("order")
+                    .first()
+                )
+                if not current_step:
+                    current_step = (
+                        resp_obj.workflow_steps.filter(user=request.user)
+                        .order_by("-order")
+                        .first()
+                    )
+
+                if current_step and not current_step.is_completed:
+                    current_step.is_completed = True
+                    current_step.completed_at = timezone.now()
+                    current_step.save(update_fields=["is_completed", "completed_at"])
+
+                next_step = None
+                if current_step:
+                    next_step = (
+                        resp_obj.workflow_steps.filter(order__gt=current_step.order, is_completed=False)
+                        .order_by("order")
+                        .first()
+                    )
+                else:
+                    next_step = (
+                        resp_obj.workflow_steps.filter(is_completed=False)
+                        .order_by("order")
+                        .first()
+                    )
+
+                next_user = next_step.user if next_step else None
+
+                if next_user is None:
+                    action_type = "COMPLETE"
+                    resp_obj.status = "SUBMITTED"
+                    resp_obj.current_owner = None
+                    resp_obj.save(update_fields=["status", "current_owner"])
+                else:
+                    resp_obj.current_owner = next_user
+                    resp_obj.save(update_fields=["current_owner"])
+
+            else:
+                to_user_id = request.data.get("to_user_id")
+                if not to_user_id:
+                    raise ValidationError({"to_user_id": "Required for ADHOC forward."})
+
+                try:
+                    next_user = User.objects.get(id=int(to_user_id))
+                except Exception:
+                    raise ValidationError({"to_user_id": "Invalid user id."})
+
+                if not resp_obj.flow_mode:
+                    resp_obj.flow_mode = "ADHOC"
+
+                resp_obj.participants.add(next_user)
+                resp_obj.participants.add(request.user)
+
+                resp_obj.current_owner = next_user
+                resp_obj.save(update_fields=["flow_mode", "current_owner"])
+
+            FormWorkflowAction.objects.create(
+                response=resp_obj,
+                from_user=request.user,
+                to_user=next_user,
+                action=action_type,
+                decision=decision,
+                remark=remark,
+                signature_url=signature_url,
+            )
+
+        return Response(self.get_serializer(resp_obj).data)

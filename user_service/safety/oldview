@@ -1,0 +1,577 @@
+from django.shortcuts import render
+
+# Create your views here.
+from decimal import Decimal
+from django.db import transaction
+from django.db.models import Count, Q
+from django.utils import timezone
+from django.contrib.auth import get_user_model
+
+from rest_framework import status, viewsets
+from rest_framework.decorators import action
+from rest_framework.parsers import MultiPartParser, FormParser
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+
+from accounts.models import UserAccess
+
+from .models import (
+    SafetySession,
+    SafetySessionAssignment,
+    SafetySessionAsset,
+    SafetySessionProgress,
+    SafetyQuiz,
+    SafetyQuizQuestion,
+    SafetyQuizOption,
+    SafetyQuizSubmission,
+    SafetyQuizAnswer,
+    SafetySessionPhoto,
+    SafetySessionAttendance,
+)
+from .serializers import (
+    SafetySessionSerializer,
+    SafetySessionDetailSerializer,
+    SafetySessionAssetCreateSerializer,
+    SafetySessionPhotoCreateSerializer,
+    SafetySessionProgressSerializer,
+    SafetyQuizPublicSerializer,
+    SafetyQuizAdminSerializer,
+    SafetyQuizUpsertSerializer,
+    SafetyQuizQuestionCreateSerializer,
+    SafetyQuizOptionCreateSerializer,
+    SafetyQuizSubmissionSerializer,
+    QuizSubmitInputSerializer,
+    AttendanceItemSerializer,
+)
+from .utils import (
+    get_user_org_id,
+    is_manager_user,
+    can_manage_session,
+    can_view_session,
+    get_user_manager_project_ids,
+)
+
+User = get_user_model()
+
+
+class SafetySessionViewSet(viewsets.ModelViewSet):
+    """
+    Managers can:
+      - create/draft/publish/archive/assign/assets/photos/attendance/quiz management/report
+    Users can:
+      - list/view assigned + published
+      - mark_viewed
+      - quiz_start, quiz (GET)
+    """
+    permission_classes = [IsAuthenticated]
+    queryset = SafetySession.objects.all().order_by("-created_at")
+
+    def get_queryset(self):
+        user = self.request.user
+        org_id = get_user_org_id(user)
+
+        qs = super().get_queryset()
+        if org_id is not None:
+            qs = qs.filter(org_id=int(org_id))
+
+        p = self.request.query_params
+        project_id = p.get("project_id")
+        mode = p.get("mode")
+        status_q = p.get("status")
+
+        if project_id:
+            qs = qs.filter(projects__project_id=int(project_id))
+        if mode:
+            qs = qs.filter(mode=mode)
+        if status_q:
+            qs = qs.filter(status=status_q)
+
+        if is_manager_user(user):
+            mgr_projects = get_user_manager_project_ids(user)
+            qs = qs.filter(Q(created_by=user) | Q(projects__project_id__in=list(mgr_projects)))
+        else:
+            qs = qs.filter(status=SafetySession.Status.PUBLISHED, assignments__user=user)
+
+        qs = qs.annotate(
+            assigned_count=Count("assignments", distinct=True),
+            viewed_count=Count("progress", filter=Q(progress__viewed_at__isnull=False), distinct=True),
+            completed_count=Count("progress", filter=Q(progress__completed_at__isnull=False), distinct=True),
+        ).distinct()
+
+        return qs
+
+    def get_serializer_class(self):
+        if self.action == "retrieve":
+            return SafetySessionDetailSerializer
+        return SafetySessionSerializer
+
+    def create(self, request, *args, **kwargs):
+        if not is_manager_user(request.user):
+            return Response({"detail": "Only Manager/Admin/ProjectHead/ProjectManager can create sessions."}, status=403)
+
+        serializer = self.get_serializer(data=request.data, context={"request": request})
+        serializer.is_valid(raise_exception=True)
+        session = serializer.save()
+
+        out = SafetySessionDetailSerializer(session, context={"request": request}).data
+        out["skipped_assignee_user_ids"] = getattr(serializer, "_skipped_assignees", [])
+        return Response(out, status=status.HTTP_201_CREATED)
+
+    def update(self, request, *args, **kwargs):
+        session = self.get_object()
+        if not can_manage_session(request.user, session):
+            return Response({"detail": "Not allowed"}, status=403)
+        return super().update(request, *args, **kwargs)
+
+    def partial_update(self, request, *args, **kwargs):
+        session = self.get_object()
+        if not can_manage_session(request.user, session):
+            return Response({"detail": "Not allowed"}, status=403)
+        return super().partial_update(request, *args, **kwargs)
+
+    def destroy(self, request, *args, **kwargs):
+        session = self.get_object()
+        if not can_manage_session(request.user, session):
+            return Response({"detail": "Not allowed"}, status=403)
+        return super().destroy(request, *args, **kwargs)
+
+    def retrieve(self, request, *args, **kwargs):
+        session = self.get_object()
+        if not can_view_session(request.user, session):
+            return Response({"detail": "Not allowed"}, status=403)
+        return super().retrieve(request, *args, **kwargs)
+
+    # -------- manager actions --------
+
+    @action(detail=True, methods=["post"])
+    def publish(self, request, pk=None):
+        session = self.get_object()
+        if not can_manage_session(request.user, session):
+            return Response({"detail": "Not allowed"}, status=403)
+        session.publish()
+        return Response({"ok": True, "status": session.status, "published_at": session.published_at})
+
+    @action(detail=True, methods=["post"])
+    def archive(self, request, pk=None):
+        session = self.get_object()
+        if not can_manage_session(request.user, session):
+            return Response({"detail": "Not allowed"}, status=403)
+        session.archive()
+        return Response({"ok": True, "status": session.status, "archived_at": session.archived_at})
+
+    @action(detail=True, methods=["post"])
+    def assign(self, request, pk=None):
+        session = self.get_object()
+        if not can_manage_session(request.user, session):
+            return Response({"detail": "Not allowed"}, status=403)
+
+        user_ids = request.data.get("user_ids") or []
+        if not isinstance(user_ids, list):
+            return Response({"detail": "user_ids must be a list"}, status=400)
+
+        session_project_ids = list(session.projects.values_list("project_id", flat=True))
+        org_id = session.org_id
+
+        candidate_users = User.objects.filter(id__in=user_ids, org=int(org_id), has_access=True)
+        candidate_user_ids = set(candidate_users.values_list("id", flat=True))
+
+        ok_user_ids = set(
+            UserAccess.objects.filter(
+                user_id__in=candidate_user_ids,
+                active=True,
+                project_id__in=session_project_ids,
+            )
+            .values_list("user_id", flat=True)
+            .distinct()
+        )
+
+        created = 0
+        skipped = []
+
+        with transaction.atomic():
+            for uid in user_ids:
+                uid = int(uid)
+                if uid not in ok_user_ids:
+                    skipped.append(uid)
+                    continue
+
+                _, was_created = SafetySessionAssignment.objects.get_or_create(
+                    session=session,
+                    user_id=uid,
+                    defaults={"assigned_by": request.user},
+                )
+                if was_created:
+                    created += 1
+
+                if session.mode == SafetySession.Mode.IN_PERSON:
+                    SafetySessionAttendance.objects.get_or_create(session=session, user_id=uid)
+
+        return Response({"ok": True, "created": created, "skipped_user_ids": skipped, "total_assigned": session.assignments.count()})
+
+    @action(detail=True, methods=["post"], parser_classes=[MultiPartParser, FormParser])
+    def assets(self, request, pk=None):
+        session = self.get_object()
+        if not can_manage_session(request.user, session):
+            return Response({"detail": "Not allowed"}, status=403)
+
+        s = SafetySessionAssetCreateSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+
+        SafetySessionAsset.objects.create(
+            session=session,
+            uploaded_by=request.user,
+            asset_type=s.validated_data["asset_type"],
+            title=s.validated_data.get("title", ""),
+            file=s.validated_data["file"],
+        )
+        return Response({"ok": True})
+
+    @action(detail=True, methods=["post"], parser_classes=[MultiPartParser, FormParser])
+    def photos(self, request, pk=None):
+        session = self.get_object()
+        if not can_manage_session(request.user, session):
+            return Response({"detail": "Not allowed"}, status=403)
+        if session.mode != SafetySession.Mode.IN_PERSON:
+            return Response({"detail": "Photos only for IN_PERSON sessions."}, status=400)
+
+        s = SafetySessionPhotoCreateSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+
+        SafetySessionPhoto.objects.create(
+            session=session,
+            uploaded_by=request.user,
+            image=s.validated_data["image"],
+            caption=s.validated_data.get("caption", ""),
+        )
+        return Response({"ok": True})
+
+    @action(detail=True, methods=["patch"])
+    def attendance(self, request, pk=None):
+        session = self.get_object()
+        if not can_manage_session(request.user, session):
+            return Response({"detail": "Not allowed"}, status=403)
+        if session.mode != SafetySession.Mode.IN_PERSON:
+            return Response({"detail": "Attendance only for IN_PERSON sessions."}, status=400)
+
+        items = request.data.get("items") or []
+        if not isinstance(items, list):
+            return Response({"detail": "items must be a list"}, status=400)
+
+        updated = 0
+        for raw in items:
+            s = AttendanceItemSerializer(data=raw)
+            s.is_valid(raise_exception=True)
+            uid = int(s.validated_data["user_id"])
+
+            obj, _ = SafetySessionAttendance.objects.get_or_create(session=session, user_id=uid)
+            obj.status = s.validated_data["status"]
+            obj.note = s.validated_data.get("note", "")
+            obj.marked_by = request.user
+            obj.marked_at = timezone.now()
+            obj.save()
+            updated += 1
+
+        return Response({"ok": True, "updated": updated})
+
+    @action(detail=True, methods=["get"])
+    def report(self, request, pk=None):
+        session = self.get_object()
+        if not can_manage_session(request.user, session):
+            return Response({"detail": "Not allowed"}, status=403)
+
+        assigned_qs = session.assignments.select_related("user").all()
+        progress_map = {p.user_id: p for p in session.progress.all()}
+        attendance_map = {a.user_id: a for a in session.attendance.all()}
+
+        quiz = getattr(session, "quiz", None)
+        latest_sub_map = {}
+
+        if quiz:
+            subs = (
+                SafetyQuizSubmission.objects.filter(quiz=quiz, status=SafetyQuizSubmission.Status.SUBMITTED)
+                .order_by("user_id", "-attempt_no", "-submitted_at")
+            )
+            for sub in subs:
+                if sub.user_id not in latest_sub_map:
+                    latest_sub_map[sub.user_id] = sub
+
+        users = []
+        for a in assigned_qs:
+            u = a.user
+            p = progress_map.get(u.id)
+            att = attendance_map.get(u.id)
+            sub = latest_sub_map.get(u.id)
+
+            users.append(
+                {
+                    "user_id": u.id,
+                    "username": u.username,
+                    "first_name": getattr(u, "first_name", "") or "",
+                    "last_name": getattr(u, "last_name", "") or "",
+                    "viewed_at": getattr(p, "viewed_at", None),
+                    "completed_at": getattr(p, "completed_at", None),
+                    "quiz": None if not sub else {
+                        "attempt_no": sub.attempt_no,
+                        "score": sub.score,
+                        "max_score": sub.max_score,
+                        "percentage": str(sub.percentage),
+                        "passed": sub.passed,
+                        "submitted_at": sub.submitted_at,
+                    },
+                    "attendance": None if session.mode != SafetySession.Mode.IN_PERSON else {
+                        "status": getattr(att, "status", "UNKNOWN"),
+                        "marked_at": getattr(att, "marked_at", None),
+                        "note": getattr(att, "note", ""),
+                    },
+                }
+            )
+
+        summary = {
+            "assigned": len(users),
+            "viewed": sum(1 for x in users if x["viewed_at"]),
+            "completed": sum(1 for x in users if x["completed_at"]),
+        }
+
+        if quiz:
+            summary["quiz_submitted"] = sum(1 for x in users if x["quiz"] is not None)
+            summary["quiz_passed"] = sum(1 for x in users if x["quiz"] and x["quiz"]["passed"])
+
+        if session.mode == SafetySession.Mode.IN_PERSON:
+            summary["present"] = sum(1 for x in users if x["attendance"] and x["attendance"]["status"] == "PRESENT")
+            summary["absent"] = sum(1 for x in users if x["attendance"] and x["attendance"]["status"] == "ABSENT")
+
+        return Response({"session_id": session.id, "summary": summary, "users": users})
+
+    # -------- user actions --------
+
+    @action(detail=True, methods=["post"])
+    def mark_viewed(self, request, pk=None):
+        session = self.get_object()
+        if not can_view_session(request.user, session) and not can_manage_session(request.user, session):
+            return Response({"detail": "Not allowed"}, status=403)
+
+        progress, _ = SafetySessionProgress.objects.get_or_create(session=session, user=request.user)
+        now = timezone.now()
+
+        if not progress.started_at:
+            progress.started_at = now
+        if not progress.viewed_at:
+            progress.viewed_at = now
+
+        mark_complete = bool(request.data.get("complete", True))
+        progress.acknowledged = bool(request.data.get("acknowledged", True))
+        progress.acknowledgement_text = request.data.get("acknowledgement_text", "") or ""
+
+        if mark_complete and not progress.completed_at:
+            progress.completed_at = now
+
+        progress.save()
+        return Response({"ok": True, "progress": SafetySessionProgressSerializer(progress).data})
+
+    @action(detail=True, methods=["get"])
+    def quiz(self, request, pk=None):
+        session = self.get_object()
+        if not can_view_session(request.user, session):
+            return Response({"detail": "Not allowed"}, status=403)
+
+        quiz = getattr(session, "quiz", None)
+        if not quiz or not quiz.is_active:
+            return Response({"detail": "No quiz for this session."}, status=404)
+
+        return Response(SafetyQuizPublicSerializer(quiz).data)
+
+    @action(detail=True, methods=["post"])
+    def quiz_start(self, request, pk=None):
+        session = self.get_object()
+        if not can_view_session(request.user, session) and not can_manage_session(request.user, session):
+            return Response({"detail": "Not allowed"}, status=403)
+
+        quiz = getattr(session, "quiz", None)
+        if not quiz or not quiz.is_active:
+            return Response({"detail": "No quiz for this session."}, status=404)
+
+        existing = quiz.submissions.filter(user=request.user, status=SafetyQuizSubmission.Status.IN_PROGRESS).first()
+        if existing:
+            return Response({"submission": SafetyQuizSubmissionSerializer(existing).data})
+
+        attempt_no = quiz.submissions.filter(user=request.user).count() + 1
+        if attempt_no > quiz.attempt_limit and not quiz.allow_retakes:
+            return Response({"detail": "Attempt limit reached."}, status=400)
+
+        sub = SafetyQuizSubmission.objects.create(quiz=quiz, user=request.user, attempt_no=attempt_no)
+        return Response({"submission": SafetyQuizSubmissionSerializer(sub).data}, status=201)
+
+    # -------- quiz management (manager-only) --------
+
+    @action(detail=True, methods=["post"])
+    def quiz_setup(self, request, pk=None):
+        session = self.get_object()
+        if not can_manage_session(request.user, session):
+            return Response({"detail": "Not allowed"}, status=403)
+
+        quiz = getattr(session, "quiz", None)
+        if quiz:
+            s = SafetyQuizUpsertSerializer(quiz, data=request.data, partial=True)
+            s.is_valid(raise_exception=True)
+            s.save()
+        else:
+            s = SafetyQuizUpsertSerializer(data=request.data)
+            s.is_valid(raise_exception=True)
+            quiz = SafetyQuiz.objects.create(session=session, **s.validated_data)
+
+        return Response({"ok": True, "quiz": SafetyQuizAdminSerializer(quiz).data})
+
+    @action(detail=True, methods=["post"])
+    def quiz_add_question(self, request, pk=None):
+        session = self.get_object()
+        if not can_manage_session(request.user, session):
+            return Response({"detail": "Not allowed"}, status=403)
+
+        quiz = getattr(session, "quiz", None)
+        if not quiz:
+            return Response({"detail": "Create quiz first via /quiz_setup/"}, status=400)
+
+        s = SafetyQuizQuestionCreateSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        q = SafetyQuizQuestion.objects.create(quiz=quiz, **s.validated_data)
+
+        return Response({"ok": True, "question_id": q.id})
+
+    @action(detail=True, methods=["post"])
+    def quiz_add_option(self, request, pk=None):
+        """
+        Body: { "question_id": 123, "order":0, "option_text":"...", "is_correct": true }
+        """
+        session = self.get_object()
+        if not can_manage_session(request.user, session):
+            return Response({"detail": "Not allowed"}, status=403)
+
+        quiz = getattr(session, "quiz", None)
+        if not quiz:
+            return Response({"detail": "Create quiz first via /quiz_setup/"}, status=400)
+
+        question_id = request.data.get("question_id")
+        if not question_id:
+            return Response({"detail": "question_id is required"}, status=400)
+
+        q = SafetyQuizQuestion.objects.filter(id=int(question_id), quiz=quiz).first()
+        if not q:
+            return Response({"detail": "Invalid question_id"}, status=404)
+
+        s = SafetyQuizOptionCreateSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+
+        opt = SafetyQuizOption.objects.create(question=q, **s.validated_data)
+        return Response({"ok": True, "option_id": opt.id})
+
+    @action(detail=True, methods=["get"])
+    def quiz_admin(self, request, pk=None):
+        """
+        Manager quiz view (includes is_correct).
+        """
+        session = self.get_object()
+        if not can_manage_session(request.user, session):
+            return Response({"detail": "Not allowed"}, status=403)
+
+        quiz = getattr(session, "quiz", None)
+        if not quiz:
+            return Response({"detail": "No quiz"}, status=404)
+
+        return Response(SafetyQuizAdminSerializer(quiz).data)
+
+
+class SafetyQuizSubmissionViewSet(viewsets.ReadOnlyModelViewSet):
+    """
+    Submit endpoint:
+      POST /safety/quiz-submissions/{id}/submit/
+    """
+    queryset = SafetyQuizSubmission.objects.all()
+    serializer_class = SafetyQuizSubmissionSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        user = self.request.user
+        org_id = get_user_org_id(user)
+        qs = super().get_queryset()
+        if org_id is not None:
+            qs = qs.filter(quiz__session__org_id=int(org_id))
+
+        if is_manager_user(user):
+            mgr_projects = get_user_manager_project_ids(user)
+            return qs.filter(
+                Q(quiz__session__created_by=user) | Q(quiz__session__projects__project_id__in=list(mgr_projects))
+            ).distinct()
+
+        return qs.filter(user=user)
+
+    @action(detail=True, methods=["post"])
+    def submit(self, request, pk=None):
+        submission = self.get_object()
+        session = submission.quiz.session
+
+        # only the user himself OR managers who manage the session
+        if submission.user_id != request.user.id and not can_manage_session(request.user, session):
+            return Response({"detail": "Not allowed"}, status=403)
+
+        if not can_view_session(submission.user, session) and not can_manage_session(request.user, session):
+            return Response({"detail": "Session not accessible"}, status=403)
+
+        if submission.status == SafetyQuizSubmission.Status.SUBMITTED:
+            return Response({"detail": "Already submitted"}, status=400)
+
+        s = QuizSubmitInputSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        answers_payload = s.validated_data["answers"]
+
+        quiz = submission.quiz
+        questions = list(quiz.questions.filter(is_active=True).prefetch_related("options"))
+        qmap = {q.id: q for q in questions}
+
+        # save answers
+        for item in answers_payload:
+            qid = int(item["question_id"])
+            selected_ids = item.get("selected_option_ids") or []
+            q = qmap.get(qid)
+            if not q:
+                continue
+
+            ans, _ = SafetyQuizAnswer.objects.get_or_create(submission=submission, question=q)
+            ans.selected_options.clear()
+
+            allowed = set(q.options.filter(is_active=True).values_list("id", flat=True))
+            cleaned = [int(x) for x in selected_ids if int(x) in allowed]
+            if cleaned:
+                ans.selected_options.add(*cleaned)
+
+        # scoring
+        score = 0
+        max_score = 0
+        for q in questions:
+            max_score += int(q.points)
+            correct_ids = set(q.options.filter(is_active=True, is_correct=True).values_list("id", flat=True))
+            ans = submission.answers.filter(question=q).first()
+            selected = set(ans.selected_options.values_list("id", flat=True)) if ans else set()
+
+            if q.question_type == SafetyQuizQuestion.QuestionType.SINGLE:
+                is_correct = (len(selected) == 1 and selected == correct_ids)
+            else:
+                is_correct = (selected == correct_ids)
+
+            if is_correct:
+                score += int(q.points)
+
+        percentage = Decimal("0.00")
+        if max_score > 0:
+            percentage = (Decimal(score) / Decimal(max_score)) * Decimal("100.00")
+
+        passed = percentage >= Decimal(str(quiz.pass_mark))
+
+        submission.score = score
+        submission.max_score = max_score
+        submission.percentage = percentage.quantize(Decimal("0.01"))
+        submission.passed = passed
+        submission.status = SafetyQuizSubmission.Status.SUBMITTED
+        submission.submitted_at = timezone.now()
+        submission.save()
+
+        return Response(SafetyQuizSubmissionSerializer(submission).data)

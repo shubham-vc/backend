@@ -1,0 +1,318 @@
+from decimal import Decimal
+from django.db import transaction
+from django.contrib.auth import get_user_model
+from rest_framework import serializers
+
+from accounts.models import UserAccess
+
+from .models import (
+    SafetySession,
+    SafetySessionProject,
+    SafetySessionAssignment,
+    SafetySessionAsset,
+    SafetySessionProgress,
+    SafetyQuiz,
+    SafetyQuizQuestion,
+    SafetyQuizOption,
+    SafetyQuizSubmission,
+    SafetyQuizAnswer,
+    SafetySessionPhoto,
+    SafetySessionAttendance,
+)
+from .utils import get_user_org_id
+
+User = get_user_model()
+
+
+# ---------------- Session ----------------
+
+class SafetySessionProjectSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = SafetySessionProject
+        fields = ["id", "project_id", "project_label"]
+
+
+class SafetySessionAssetSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = SafetySessionAsset
+        fields = ["id", "asset_type", "title", "file", "uploaded_at", "is_active"]
+        read_only_fields = ["id", "uploaded_at"]
+
+
+class SafetySessionAssetCreateSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = SafetySessionAsset
+        fields = ["asset_type", "title", "file"]
+
+
+class SafetySessionPhotoSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = SafetySessionPhoto
+        fields = ["id", "image", "caption", "uploaded_at", "is_active"]
+        read_only_fields = ["id", "uploaded_at"]
+
+
+class SafetySessionPhotoCreateSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = SafetySessionPhoto
+        fields = ["image", "caption"]
+
+
+class SafetySessionProgressSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = SafetySessionProgress
+        fields = [
+            "id",
+            "started_at",
+            "viewed_at",
+            "completed_at",
+            "acknowledged",
+            "acknowledgement_text",
+            "last_position_seconds",
+        ]
+
+
+class SafetySessionSerializer(serializers.ModelSerializer):
+    project_ids = serializers.ListField(child=serializers.IntegerField(), write_only=True, required=True)
+    assignee_user_ids = serializers.ListField(child=serializers.IntegerField(), write_only=True, required=False)
+
+    projects = SafetySessionProjectSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = SafetySession
+        fields = [
+            "id",
+            "org_id",
+            "mode",
+            "status",
+            "title",
+            "description",
+            "location",
+            "scheduled_at",
+            "due_at",
+            "acknowledgement_text",
+            "published_at",
+            "archived_at",
+            "created_at",
+            "updated_at",
+            "projects",
+            "project_ids",
+            "assignee_user_ids",
+        ]
+        read_only_fields = [
+            "id",
+            "org_id",
+            "status",
+            "published_at",
+            "archived_at",
+            "created_at",
+            "updated_at",
+            "projects",
+        ]
+
+    def create(self, validated_data):
+        request = self.context["request"]
+        creator = request.user
+
+        org_id = get_user_org_id(creator)
+        if org_id is None:
+            raise serializers.ValidationError("User has no org. Cannot create safety session.")
+
+        project_ids = list(dict.fromkeys(validated_data.pop("project_ids", []) or []))
+        assignee_ids = list(dict.fromkeys(validated_data.pop("assignee_user_ids", []) or []))
+
+        if not project_ids:
+            raise serializers.ValidationError({"project_ids": "At least one project_id is required."})
+
+        self._skipped_assignees = []
+
+        with transaction.atomic():
+            session = SafetySession.objects.create(
+                org_id=int(org_id),
+                created_by=creator,
+                status=SafetySession.Status.DRAFT,
+                **validated_data,
+            )
+
+            for pid in project_ids:
+                SafetySessionProject.objects.create(session=session, project_id=int(pid))
+
+            # optional assignment at create
+            if assignee_ids:
+                # must be same org + has_access True
+                candidate_users = User.objects.filter(
+                    id__in=assignee_ids,
+                    org=int(org_id),
+                    has_access=True,
+                )
+                candidate_user_ids = set(candidate_users.values_list("id", flat=True))
+
+                # must have active UserAccess in ANY session project
+                ok_user_ids = set(
+                    UserAccess.objects.filter(
+                        user_id__in=candidate_user_ids,
+                        active=True,
+                        project_id__in=project_ids,
+                    )
+                    .values_list("user_id", flat=True)
+                    .distinct()
+                )
+
+                for uid in assignee_ids:
+                    uid = int(uid)
+                    if uid not in ok_user_ids:
+                        self._skipped_assignees.append(uid)
+                        continue
+
+                    SafetySessionAssignment.objects.get_or_create(
+                        session=session,
+                        user_id=uid,
+                        defaults={"assigned_by": creator},
+                    )
+
+                    if session.mode == SafetySession.Mode.IN_PERSON:
+                        SafetySessionAttendance.objects.get_or_create(session=session, user_id=uid)
+
+        return session
+
+
+class SafetySessionDetailSerializer(SafetySessionSerializer):
+    assets = SafetySessionAssetSerializer(many=True, read_only=True)
+    photos = SafetySessionPhotoSerializer(many=True, read_only=True)
+
+    assigned_count = serializers.IntegerField(read_only=True)
+    viewed_count = serializers.IntegerField(read_only=True)
+    completed_count = serializers.IntegerField(read_only=True)
+
+    class Meta(SafetySessionSerializer.Meta):
+        fields = SafetySessionSerializer.Meta.fields + [
+            "assets",
+            "photos",
+            "assigned_count",
+            "viewed_count",
+            "completed_count",
+        ]
+
+
+# ---------------- Quiz (Public vs Admin) ----------------
+
+class SafetyQuizOptionPublicSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = SafetyQuizOption
+        fields = ["id", "order", "option_text"]  # ✅ hide is_correct
+
+
+class SafetyQuizOptionAdminSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = SafetyQuizOption
+        fields = ["id", "order", "option_text", "is_correct", "is_active"]
+
+
+class SafetyQuizQuestionPublicSerializer(serializers.ModelSerializer):
+    options = SafetyQuizOptionPublicSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = SafetyQuizQuestion
+        fields = ["id", "order", "question_text", "question_type", "points", "options", "is_active"]
+
+
+class SafetyQuizQuestionAdminSerializer(serializers.ModelSerializer):
+    options = SafetyQuizOptionAdminSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = SafetyQuizQuestion
+        fields = ["id", "order", "question_text", "question_type", "points", "options", "is_active"]
+
+
+class SafetyQuizPublicSerializer(serializers.ModelSerializer):
+    questions = SafetyQuizQuestionPublicSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = SafetyQuiz
+        fields = [
+            "id",
+            "pass_mark",
+            "attempt_limit",
+            "allow_retakes",
+            "shuffle_questions",
+            "shuffle_options",
+            "is_active",
+            "questions",
+        ]
+
+
+class SafetyQuizAdminSerializer(serializers.ModelSerializer):
+    questions = SafetyQuizQuestionAdminSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = SafetyQuiz
+        fields = [
+            "id",
+            "pass_mark",
+            "attempt_limit",
+            "allow_retakes",
+            "shuffle_questions",
+            "shuffle_options",
+            "is_active",
+            "questions",
+        ]
+
+
+class SafetyQuizUpsertSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = SafetyQuiz
+        fields = [
+            "pass_mark",
+            "attempt_limit",
+            "allow_retakes",
+            "shuffle_questions",
+            "shuffle_options",
+            "is_active",
+        ]
+
+
+class SafetyQuizQuestionCreateSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = SafetyQuizQuestion
+        fields = ["order", "question_text", "question_type", "points", "is_active"]
+
+
+class SafetyQuizOptionCreateSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = SafetyQuizOption
+        fields = ["order", "option_text", "is_correct", "is_active"]
+
+
+class SafetyQuizSubmissionSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = SafetyQuizSubmission
+        fields = [
+            "id",
+            "quiz",
+            "attempt_no",
+            "status",
+            "started_at",
+            "submitted_at",
+            "score",
+            "max_score",
+            "percentage",
+            "passed",
+        ]
+        read_only_fields = fields
+
+
+class QuizSubmitAnswerInputSerializer(serializers.Serializer):
+    question_id = serializers.IntegerField()
+    selected_option_ids = serializers.ListField(child=serializers.IntegerField(), required=False)
+
+
+class QuizSubmitInputSerializer(serializers.Serializer):
+    answers = QuizSubmitAnswerInputSerializer(many=True)
+
+
+# ---------------- Attendance ----------------
+
+class AttendanceItemSerializer(serializers.Serializer):
+    user_id = serializers.IntegerField()
+    status = serializers.ChoiceField(choices=SafetySessionAttendance.AttendanceStatus.choices)
+    note = serializers.CharField(required=False, allow_blank=True)

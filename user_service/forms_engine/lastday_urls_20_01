@@ -1,0 +1,71 @@
+# forms_engine/urls.py
+from django.urls import include, path
+from rest_framework.routers import DefaultRouter
+
+from .views import (
+    ApplyFormPacksToProjectAPIView,
+    AssignedFormsForProjectAPIView,
+    FieldDefinitionViewSet,
+    FormAssetViewSet,
+    FormAssignmentViewSet,
+    FormPackItemViewSet,
+    FormPackViewSet,
+    FormResponseViewSet,
+    FormTemplateVersionViewSet,
+    FormTemplateViewSet,
+    # ✅ NEW
+    ManagerDecideAssignmentsAPIView,
+    BasketAvailableForProjectAPIView,
+    ProjectStageBasketViewSet,
+)
+from .views_excel import FormExcelPreviewAPIView
+
+router = DefaultRouter()
+router.register(r"templates", FormTemplateViewSet, basename="forms-templates")
+router.register(r"template-versions", FormTemplateVersionViewSet, basename="forms-template-versions")
+router.register(r"assignments", FormAssignmentViewSet, basename="forms-assignments")
+router.register(r"fields", FieldDefinitionViewSet, basename="forms-fields")
+router.register(r"assets", FormAssetViewSet, basename="forms-assets")
+router.register(r"responses", FormResponseViewSet, basename="forms-responses")
+router.register(r"packs", FormPackViewSet, basename="forms-packs")
+router.register(r"pack-items", FormPackItemViewSet, basename="forms-pack-items")
+
+# ✅ NEW: baskets CRUD (manager)
+router.register(r"baskets", ProjectStageBasketViewSet, basename="forms-baskets")
+
+urlpatterns = [
+    # excel -> json preview (existing)
+    path("excel/preview/", FormExcelPreviewAPIView.as_view(), name="form-excel-preview"),
+
+    # ✅ packs -> project (admin)
+    path(
+        "packs/apply-to-project/",
+        ApplyFormPacksToProjectAPIView.as_view(),
+        name="forms-apply-packs-to-project",
+    ),
+
+    # ✅ assigned forms for project (role filter + unlock info + manager decision gate)
+    path(
+        "assigned/",
+        AssignedFormsForProjectAPIView.as_view(),
+        name="forms-assigned-for-project",
+    ),
+
+    # ✅ NEW: manager decides assignment publish/basket/pending
+    path(
+        "manager/decide/",
+        ManagerDecideAssignmentsAPIView.as_view(),
+        name="forms-manager-decide",
+    ),
+
+    # ✅ NEW: baskets available for current user (targets + unlock)
+    path(
+        "baskets/available/",
+        BasketAvailableForProjectAPIView.as_view(),
+        name="forms-baskets-available",
+    ),
+
+    # viewsets
+    path("", include(router.urls)),
+]
+

@@ -1,0 +1,1771 @@
+# forms_engine/views.py
+import logging
+from io import BytesIO
+
+import requests
+from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.db import transaction
+from django.db.models import Q
+from django.http import FileResponse
+from django.utils import timezone
+
+from rest_framework import permissions, status, viewsets
+from rest_framework.decorators import action
+from rest_framework.exceptions import ValidationError
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+# ✅ NEW: DB roles from UserAccessRole (via UserAccess.roles)
+from accounts.models import UserAccess
+
+from .models import (
+    FieldDefinition,
+    FormAsset,
+    FormAssignment,
+    FormPack,
+    FormPackItem,
+    FormResponse,
+    FormTemplate,
+    FormTemplateVersion,
+    FormWorkflowAction,
+    FormWorkflowStep,
+    # ✅ NEW
+    ProjectFormManagerDecision,
+    ProjectStageBasket,
+    ProjectStageBasketItem,
+    ProjectStageBasketTarget,
+    ProjectStageBasketFlow,
+    ManagerAssignmentState,
+    BasketTargetKind,
+)
+from .pdf_exporter import render_form_response_pdf
+from .serializers import (
+    FieldDefinitionSerializer,
+    FormAssetSerializer,
+    FormAssignmentSerializer,
+    FormPackItemSerializer,
+    FormPackSerializer,
+    FormResponseSerializer,
+    FormTemplateSerializer,
+    FormTemplateVersionSerializer,
+    # ✅ NEW
+    ProjectStageBasketSerializer,
+    ProjectFormManagerDecisionSerializer,
+)
+
+logger = logging.getLogger(__name__)
+User = get_user_model()
+
+# -----------------------------
+# Helpers: roles
+# -----------------------------
+
+
+def get_user_role_codes(user):
+    """
+    Current user ke role codes list (UPPERCASE) return karo.
+
+    Supports:
+    - user.roles = ["CHECKER", "MAKER"]  (list/JSON)
+    - user.role = "CHECKER"             (CharField)
+    - user.groups names
+    """
+    if not user or not getattr(user, "is_authenticated", False):
+        return []
+
+    codes = set()
+
+    # 1) JSON/list roles
+    roles_attr = getattr(user, "roles", None)
+    if isinstance(roles_attr, (list, tuple, set)):
+        for r in roles_attr:
+            if r:
+                codes.add(str(r).upper())
+
+    # 2) single role field
+    single_role = getattr(user, "role", None)
+    if isinstance(single_role, str) and single_role:
+        codes.add(single_role.upper())
+    elif getattr(single_role, "code", None):
+        codes.add(str(single_role.code).upper())
+
+    # 3) groups fallback
+    try:
+        for g in getattr(user, "groups", []).all():
+            name = getattr(g, "name", None)
+            if name:
+                codes.add(str(name).upper())
+    except Exception:
+        pass
+
+    return list(codes)
+
+
+def _extract_jwt_payload(request):
+    """
+    request.auth can be:
+    - dict-like
+    - SimpleJWT token with .payload
+    - None
+    """
+    raw = getattr(request, "auth", None)
+    try:
+        if isinstance(raw, dict):
+            return raw or {}
+        payload = getattr(raw, "payload", None)
+        if isinstance(payload, dict):
+            return payload or {}
+    except Exception:
+        pass
+    return {}
+
+
+def _truthy(v):
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return v != 0
+    if isinstance(v, str):
+        return v.strip().lower() in ("1", "true", "yes", "y")
+    return False
+
+
+def _get_roles_from_db_access(user, project_id_int=None):
+    """
+    Reads roles from accounts.UserAccessRole for this user.
+
+    IMPORTANT:
+    - Your UserAccess.project_id can be NULL (global access). We include it.
+    - We include both:
+        (project_id = project_id_int) OR (project_id IS NULL)
+      when project_id_int is provided.
+    """
+    if not user or not getattr(user, "is_authenticated", False):
+        return set()
+
+    qs = UserAccess.objects.filter(user=user, active=True)
+
+    if project_id_int is not None:
+        qs = qs.filter(Q(project_id=int(project_id_int)) | Q(project_id__isnull=True))
+
+    qs = qs.prefetch_related("roles")
+
+    out = set()
+    for ua in qs:
+        for r in ua.roles.all():
+            if getattr(r, "role", None):
+                out.add(str(r.role).upper())
+    return out
+
+
+def _get_user_roles_from_request(request, project_id_int=None):
+    """
+    Roles from:
+    - JWT payload booleans: is_manager / is_project_manager / is_project_head / superadmin
+    - JWT payload "roles": [...]
+    - JWT payload "accesses": [{project_id, roles:[...]}]
+    - DB fallback: UserAccessRole via UserAccess.roles
+    - DB fallback: get_user_role_codes (groups / legacy)
+    """
+    payload = _extract_jwt_payload(request) or {}
+    roles = set()
+
+    # ---- boolean flags from TOKEN (your token has is_manager=true) ----
+    if _truthy(payload.get("superadmin")):
+        roles.add("ADMIN")
+    if _truthy(payload.get("is_manager")):
+        roles.add("MANAGER")
+    if _truthy(payload.get("is_project_manager")):
+        roles.add("PROJECT_MANAGER")
+    if _truthy(payload.get("is_project_head")):
+        roles.add("PROJECT_HEAD")
+
+    # Some setups also send payload.role="Manager"
+    role_one = payload.get("role")
+    if isinstance(role_one, str) and role_one.strip():
+        roles.add(role_one.strip().upper())
+
+    # ---- boolean flags from DB user ----
+    u = getattr(request, "user", None)
+    if u:
+        if getattr(u, "is_staff", False):
+            roles.add("ADMIN")
+        if getattr(u, "is_manager", False):
+            roles.add("MANAGER")
+        if getattr(u, "is_project_manager", False):
+            roles.add("PROJECT_MANAGER")
+        if getattr(u, "is_project_head", False):
+            roles.add("PROJECT_HEAD")
+
+    # ---- payload.roles list ----
+    for r in payload.get("roles") or []:
+        if r:
+            roles.add(str(r).upper())
+
+    # ---- payload.accesses roles list ----
+    for acc in payload.get("accesses") or []:
+        if not isinstance(acc, dict):
+            continue
+
+        acc_pid = acc.get("project_id", None)
+        try:
+            acc_pid_int = int(acc_pid) if acc_pid is not None else None
+        except Exception:
+            acc_pid_int = None
+
+        # If this access has a concrete project_id and it doesn't match requested project -> skip
+        if project_id_int is not None and acc_pid_int is not None and acc_pid_int != int(project_id_int):
+            continue
+
+        for r in acc.get("roles") or []:
+            if r:
+                roles.add(str(r).upper())
+
+    # ---- DB roles from UserAccessRole ----
+    roles |= _get_roles_from_db_access(getattr(request, "user", None), project_id_int=project_id_int)
+
+    # ---- legacy/group fallback ----
+    for r in get_user_role_codes(getattr(request, "user", None)) or []:
+        if r:
+            roles.add(str(r).upper())
+
+    return roles
+
+
+def _is_manager_user(request, project_id_int=None) -> bool:
+    """
+    Manager detection (fix for your current token where roles[] is empty):
+    - is_staff => superadmin
+    - OR user boolean flags => is_manager / is_project_manager / is_project_head
+    - OR JWT booleans => is_manager / is_project_manager / is_project_head
+    - OR role codes contains MANAGER / PROJECT_MANAGER / PROJECT_HEAD / ADMIN
+    """
+    u = getattr(request, "user", None)
+    if u and getattr(u, "is_staff", False):
+        return True
+
+    # DB flags
+    if u and (
+        getattr(u, "is_manager", False)
+        or getattr(u, "is_project_manager", False)
+        or getattr(u, "is_project_head", False)
+    ):
+        return True
+
+    # JWT flags
+    payload = _extract_jwt_payload(request) or {}
+    if _truthy(payload.get("is_manager")) or _truthy(payload.get("is_project_manager")) or _truthy(payload.get("is_project_head")):
+        return True
+
+    roles = _get_user_roles_from_request(request, project_id_int=project_id_int) or set()
+    managerish = {"MANAGER", "PROJECT_MANAGER", "PROJECT_HEAD", "ADMIN"}
+    return any(r in managerish for r in roles)
+
+
+def _ensure_manager_decision(assignment: FormAssignment):
+    """
+    Every assignment created by superadmin should have a decision row.
+    Backward-compat: if missing, treat it as published later, but we still create PENDING.
+    """
+    try:
+        _ = assignment.manager_decision
+        return
+    except Exception:
+        pass
+
+    ProjectFormManagerDecision.objects.create(
+        assignment=assignment,
+        state=ManagerAssignmentState.PENDING,
+        decided_by=None,
+        decided_at=None,
+        note="Auto-created on assignment creation",
+    )
+
+
+def _get_user_tree_node_ids_from_request(request):
+    """
+    Best-effort: tries to read user-tree node ids from JWT.
+    Supports:
+      payload.user_tree_node_id
+      payload.user_tree_node_ids
+      payload.tree.node_ids
+    """
+    payload = _extract_jwt_payload(request) or {}
+    out = set()
+
+    def add_int(x):
+        try:
+            out.add(int(x))
+        except Exception:
+            pass
+
+    v = payload.get("user_tree_node_id")
+    if v is not None:
+        add_int(v)
+
+    xs = payload.get("user_tree_node_ids") or []
+    if isinstance(xs, (list, tuple)):
+        for x in xs:
+            add_int(x)
+
+    tree = payload.get("tree") or {}
+    if isinstance(tree, dict):
+        ids = tree.get("node_ids") or []
+        if isinstance(ids, (list, tuple)):
+            for x in ids:
+                add_int(x)
+
+    return out
+
+
+# -----------------------------
+# Helpers: Stage unlock (from checklists mini-dashboard + projects stage info)
+# -----------------------------
+
+
+def _get_header_auth(request):
+    auth = request.META.get("HTTP_AUTHORIZATION")
+    return {"Authorization": auth} if auth else {}
+
+
+def _get_base_url(name, default):
+    v = getattr(settings, name, None)
+    if v:
+        return str(v).rstrip("/")
+    return default.rstrip("/")
+
+
+def _fetch_json(url, headers=None, timeout=8):
+    r = requests.get(url, headers=headers or {}, timeout=timeout)
+    r.raise_for_status()
+    return r.json()
+
+
+def _fetch_stage_unlock_global(request, project_id_int):
+    """
+    Calls:
+      GET {CHECKLISTS_MINI_DASHBOARD_URL}?project_id={id}
+    Expected:
+      stage_unlock.global.latest_reached_stage_id
+      stage_unlock.global.reached_stage_ids
+    """
+    base = _get_base_url("KONSTRUCT_BASE_URL", "https://konstruct.world")
+    mini_url = getattr(
+        settings,
+        "CHECKLISTS_MINI_DASHBOARD_URL",
+        f"{base}/checklists/stats/mini-dashboard/",
+    )
+    mini_url = str(mini_url).rstrip("/")
+
+    url = f"{mini_url}/?project_id={int(project_id_int)}"
+    headers = _get_header_auth(request)
+
+    data = _fetch_json(url, headers=headers, timeout=8) or {}
+    stage_unlock = (data.get("stage_unlock") or {}).get("global") or {}
+
+    reached_stage_ids = stage_unlock.get("reached_stage_ids") or []
+    current_stage_ids = stage_unlock.get("current_stage_ids") or []
+    latest_reached_stage_id = stage_unlock.get("latest_reached_stage_id")
+    latest_current_stage_id = stage_unlock.get("latest_current_stage_id")
+
+    def _safe_int_list(xs):
+        out = []
+        for x in xs or []:
+            try:
+                out.append(int(x))
+            except Exception:
+                continue
+        return out
+
+    def _safe_int(x):
+        try:
+            return int(x)
+        except Exception:
+            return None
+
+    return {
+        "raw": stage_unlock,
+        "reached_stage_ids": set(_safe_int_list(reached_stage_ids)),
+        "current_stage_ids": set(_safe_int_list(current_stage_ids)),
+        "latest_reached_stage_id": _safe_int(latest_reached_stage_id),
+        "latest_current_stage_id": _safe_int(latest_current_stage_id),
+    }
+
+
+def _fetch_stage_sequence(request, stage_id_int):
+    """
+    Calls:
+      GET {KONSTRUCT_BASE_URL}/projects/stages/{stage_id}/info/
+    Returns stage_sequence
+    """
+    base = _get_base_url("KONSTRUCT_BASE_URL", "https://konstruct.world")
+    url = f"{base}/projects/stages/{int(stage_id_int)}/info/"
+    headers = _get_header_auth(request)
+    data = _fetch_json(url, headers=headers, timeout=8) or {}
+    try:
+        return int(data.get("stage_sequence"))
+    except Exception:
+        return None
+
+
+def _build_unlock_context(request, project_id_int):
+    """
+    returns:
+      {
+        "ok": bool,
+        "max_reached_sequence": int|None,
+        "reached_stage_ids": set(int),
+        "stage_id_to_sequence": {stage_id: seq},
+        "error": str|None,
+      }
+    """
+    try:
+        unlock = _fetch_stage_unlock_global(request, project_id_int)
+        reached_ids = unlock["reached_stage_ids"]
+
+        stage_id_to_seq = {}
+        seqs = []
+        for sid in sorted(reached_ids):
+            seq = _fetch_stage_sequence(request, sid)
+            if seq is not None:
+                stage_id_to_seq[sid] = seq
+                seqs.append(seq)
+
+        max_seq = max(seqs) if seqs else None
+
+        return {
+            "ok": True,
+            "max_reached_sequence": max_seq,
+            "reached_stage_ids": reached_ids,
+            "stage_id_to_sequence": stage_id_to_seq,
+            "latest_reached_stage_id": unlock.get("latest_reached_stage_id"),
+            "error": None,
+        }
+    except Exception as exc:
+        logger.warning("unlock_context failed project_id=%s err=%s", project_id_int, exc)
+        return {
+            "ok": False,
+            "max_reached_sequence": None,
+            "reached_stage_ids": set(),
+            "stage_id_to_sequence": {},
+            "latest_reached_stage_id": None,
+            "error": str(exc),
+        }
+
+
+def _parse_stage_gate(gate):
+    if gate in (None, "", [], {}):
+        return ("NONE", None)
+
+    if isinstance(gate, int):
+        return ("SEQ", gate)
+
+    if isinstance(gate, str):
+        s = gate.strip()
+        if s.isdigit():
+            return ("SEQ", int(s))
+        return ("NONE", None)
+
+    if isinstance(gate, dict):
+        for k in ("min_stage_sequence", "min_sequence", "stage_sequence", "sequence"):
+            if k in gate and gate.get(k) not in (None, "", [], {}):
+                try:
+                    return ("SEQ", int(gate.get(k)))
+                except Exception:
+                    pass
+
+        for k in ("min_stage_id", "stage_id"):
+            if k in gate and gate.get(k) not in (None, "", [], {}):
+                try:
+                    return ("STAGE_ID", int(gate.get(k)))
+                except Exception:
+                    pass
+
+    return ("NONE", None)
+
+
+def _is_unlocked_by_gate(gate, unlock_ctx):
+    gate_type, gate_val = _parse_stage_gate(gate)
+
+    if gate_type == "NONE":
+        return (True, "no_gate")
+
+    if not unlock_ctx.get("ok"):
+        return (True, "unlock_state_unavailable")
+
+    if gate_type == "STAGE_ID":
+        reached = unlock_ctx.get("reached_stage_ids") or set()
+        if gate_val in reached:
+            return (True, "reached_stage_id")
+        seq = unlock_ctx.get("stage_id_to_sequence", {}).get(gate_val)
+        max_seq = unlock_ctx.get("max_reached_sequence")
+        if seq is not None and max_seq is not None and seq <= max_seq:
+            return (True, "reached_sequence_via_stage_id")
+        return (False, "stage_id_not_reached")
+
+    max_seq = unlock_ctx.get("max_reached_sequence")
+    if max_seq is None:
+        return (True, "no_reached_sequence")
+    return (bool(int(gate_val) <= int(max_seq)), "sequence_check")
+
+
+def _basket_is_unlocked(basket: ProjectStageBasket, unlock_ctx):
+    """
+    Basket unlock:
+      - if stage_sequence present => compare with max_reached_sequence
+      - else if stage_id present => reached stage_id OR compare its sequence if available
+    """
+    if not basket:
+        return (True, "no_basket")
+    if not unlock_ctx.get("ok"):
+        return (True, "unlock_state_unavailable")
+
+    max_seq = unlock_ctx.get("max_reached_sequence")
+
+    if basket.stage_sequence is not None:
+        if max_seq is None:
+            return (True, "no_reached_sequence")
+        return (bool(int(basket.stage_sequence) <= int(max_seq)), "basket_stage_sequence")
+
+    if basket.stage_id is not None:
+        reached = unlock_ctx.get("reached_stage_ids") or set()
+        if int(basket.stage_id) in reached:
+            return (True, "basket_stage_id_reached")
+
+        seq = unlock_ctx.get("stage_id_to_sequence", {}).get(int(basket.stage_id))
+        if seq is not None and max_seq is not None and seq <= max_seq:
+            return (True, "basket_stage_id_sequence_ok")
+
+        return (False, "basket_stage_id_not_reached")
+
+    return (True, "no_stage_on_basket")
+
+
+# -----------------------------
+# Permissions
+# -----------------------------
+
+
+class IsSuperAdmin(permissions.BasePermission):
+    def has_permission(self, request, view):
+        return bool(request.user and request.user.is_staff)
+
+
+class IsManagerOrSuperAdmin(permissions.BasePermission):
+    """
+    ✅ FIX:
+    - list/create => needs project_id in query/body and must be manager for that project
+    - detail actions (retrieve/update/destroy/custom actions) => allow has_permission,
+      then enforce using has_object_permission by checking obj.project_id
+    """
+
+    def has_permission(self, request, view):
+        if not (request.user and request.user.is_authenticated):
+            return False
+        if request.user.is_staff:
+            return True
+
+        action = getattr(view, "action", None)
+
+        pid = request.query_params.get("project_id") or request.data.get("project_id")
+        pid_int = None
+        try:
+            pid_int = int(pid) if pid else None
+        except Exception:
+            pid_int = None
+
+        if action in ("list", "create"):
+            if pid_int is None:
+                return False
+            return _is_manager_user(request, project_id_int=pid_int)
+
+        # detail endpoints: validate later using object permission
+        return True
+
+    def has_object_permission(self, request, view, obj):
+        if request.user.is_staff:
+            return True
+        pid_int = None
+        try:
+            pid_int = int(getattr(obj, "project_id", None))
+        except Exception:
+            pid_int = None
+        return _is_manager_user(request, project_id_int=pid_int)
+
+
+# -----------------------------
+# Superadmin ViewSets
+# -----------------------------
+
+
+class FormTemplateViewSet(viewsets.ModelViewSet):
+    queryset = FormTemplate.objects.all()
+    serializer_class = FormTemplateSerializer
+    permission_classes = [permissions.IsAuthenticated, IsSuperAdmin]
+
+    def perform_create(self, serializer):
+        serializer.save(created_by=self.request.user)
+
+
+class FormTemplateVersionViewSet(viewsets.ModelViewSet):
+    queryset = FormTemplateVersion.objects.select_related("template").all()
+    serializer_class = FormTemplateVersionSerializer
+    permission_classes = [permissions.IsAuthenticated, IsSuperAdmin]
+
+    def perform_create(self, serializer):
+        template = serializer.validated_data["template"]
+        last = (
+            FormTemplateVersion.objects.filter(template=template)
+            .order_by("-version")
+            .first()
+        )
+        next_version = (last.version + 1) if last else 1
+        serializer.save(version=next_version, created_by=self.request.user)
+
+
+class FormAssignmentViewSet(viewsets.ModelViewSet):
+    queryset = FormAssignment.objects.select_related(
+        "template_version",
+        "template_version__template",
+        "source_pack",
+    ).all()
+    serializer_class = FormAssignmentSerializer
+    permission_classes = [permissions.IsAuthenticated, IsSuperAdmin]
+
+    def perform_create(self, serializer):
+        assignment = serializer.save()
+        _ensure_manager_decision(assignment)
+
+    def perform_update(self, serializer):
+        assignment = serializer.save()
+        _ensure_manager_decision(assignment)
+
+
+class FieldDefinitionViewSet(viewsets.ModelViewSet):
+    queryset = FieldDefinition.objects.all()
+    serializer_class = FieldDefinitionSerializer
+    permission_classes = [permissions.IsAuthenticated, IsSuperAdmin]
+
+    def perform_create(self, serializer):
+        serializer.save(created_by=self.request.user)
+
+
+class FormAssetViewSet(viewsets.ModelViewSet):
+    queryset = FormAsset.objects.all()
+    serializer_class = FormAssetSerializer
+    permission_classes = [permissions.IsAuthenticated, IsSuperAdmin]
+
+
+class FormPackViewSet(viewsets.ModelViewSet):
+    queryset = FormPack.objects.all()
+    serializer_class = FormPackSerializer
+    permission_classes = [permissions.IsAuthenticated, IsSuperAdmin]
+
+    def perform_create(self, serializer):
+        serializer.save(created_by=self.request.user)
+
+
+class FormPackItemViewSet(viewsets.ModelViewSet):
+    queryset = FormPackItem.objects.select_related("pack", "template").all()
+    serializer_class = FormPackItemSerializer
+    permission_classes = [permissions.IsAuthenticated, IsSuperAdmin]
+
+
+# -----------------------------
+# Client/Project APIs
+# -----------------------------
+
+
+class AssignedFormsForProjectAPIView(APIView):
+    """
+    GET /api/forms/assigned/?project_id=...&usage_type=...&assignment_id=...&flat=1
+
+    ✅ NEW behavior:
+    - Superadmin assigns to project => default decision state PENDING => ONLY manager sees.
+    - Non-manager users see only:
+        decision.state == PUBLISHED_ALL  OR decision missing (backward-compat)
+      (BASKET/PENDING excluded)
+
+    - Managers see all (PENDING / PUBLISHED_ALL / BASKET)
+
+    Existing:
+    - Role-based visibility (visible_to_roles)
+    - Adds unlock info per assignment (stage_gate vs mini-dashboard stage_unlock.global)
+    """
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, *args, **kwargs):
+        project_id = request.query_params.get("project_id")
+        usage_type = (request.query_params.get("usage_type") or "").strip()
+        assignment_id = request.query_params.get("assignment_id")
+        flat = (request.query_params.get("flat") or "").strip()
+
+        if not project_id:
+            raise ValidationError({"project_id": "This query param is required."})
+
+        try:
+            project_id_int = int(project_id)
+        except Exception:
+            raise ValidationError({"project_id": "Invalid project_id"})
+
+        qs = (
+            FormAssignment.objects.select_related(
+                "template_version",
+                "template_version__template",
+                "source_pack",
+                "manager_decision",
+            )
+            .filter(project_id=project_id_int, is_active=True)
+            .order_by("id")
+        )
+
+        if usage_type:
+            qs = qs.filter(usage_type=usage_type)
+
+        if assignment_id:
+            try:
+                qs = qs.filter(id=int(assignment_id))
+            except Exception:
+                raise ValidationError({"assignment_id": "Invalid assignment_id"})
+
+        is_manager = _is_manager_user(request, project_id_int=project_id_int)
+
+        # ---- decision filtering ----
+        if not is_manager:
+            qs = qs.filter(
+                Q(manager_decision__isnull=True)
+                | Q(manager_decision__state=ManagerAssignmentState.PUBLISHED_ALL)
+            )
+
+        # ---- role-based filtering ----
+        user = request.user
+        if user.is_staff:
+            assignments = list(qs)
+        else:
+            user_roles = _get_user_roles_from_request(request, project_id_int=project_id_int)
+
+            def is_visible(a: FormAssignment) -> bool:
+                allowed = a.visible_to_roles or []
+                if not allowed:
+                    return True  # public
+                allowed_upper = {str(x).upper() for x in allowed if x}
+                return any(r in allowed_upper for r in user_roles)
+
+            if not user_roles:
+                assignments = [a for a in qs if not (a.visible_to_roles or [])]
+            else:
+                assignments = [a for a in qs if is_visible(a)]
+
+        # ---- stage unlock context (one call) ----
+        unlock_ctx = _build_unlock_context(request, project_id_int)
+
+        ser = FormAssignmentSerializer(assignments, many=True, context={"request": request})
+        data = ser.data
+
+        id_to_obj = {a.id: a for a in assignments}
+        out = []
+        for row in data:
+            a = id_to_obj.get(row.get("id"))
+            gate = getattr(a, "stage_gate", None) if a else None
+            is_unlocked, reason = _is_unlocked_by_gate(gate, unlock_ctx)
+            row["is_unlocked"] = bool(is_unlocked)
+            row["lock_reason"] = reason
+
+            # expose decision_state in a flat way (helps FE)
+            dec = getattr(a, "manager_decision", None) if a else None
+            row["decision_state"] = getattr(dec, "state", None) or "PUBLISHED_ALL"  # backward-compat default
+            out.append(row)
+
+        if flat == "1":
+            return Response(out)
+
+        unlock_meta = {
+            "ok": unlock_ctx.get("ok"),
+            "error": unlock_ctx.get("error"),
+            "max_reached_sequence": unlock_ctx.get("max_reached_sequence"),
+            "latest_reached_stage_id": unlock_ctx.get("latest_reached_stage_id"),
+            "reached_stage_ids": sorted(list(unlock_ctx.get("reached_stage_ids") or [])),
+            "stage_id_to_sequence": unlock_ctx.get("stage_id_to_sequence") or {},
+            "note": "Forms unlocked when (stage_gate.min_stage_sequence <= max_reached_sequence) using checklists stage_unlock.global",
+        }
+
+        return Response(
+            {
+                "project_id": project_id_int,
+                "viewer": {
+                    "is_manager": bool(is_manager),
+                    "user_id": request.user.id,
+                },
+                "filters": {
+                    "project_id": project_id_int,
+                    "usage_type": usage_type or None,
+                    "assignment_id": assignment_id or None,
+                },
+                "unlock_meta": unlock_meta,
+                "results": out,
+            }
+        )
+
+
+class ApplyFormPacksToProjectAPIView(APIView):
+    """
+    POST /api/forms/packs/apply-to-project/
+    body:
+    {
+      "project_id": 123,
+      "client_id": 45,          # optional
+      "pack_ids": [1, 2, 3],
+      "replace": true           # optional, default true
+    }
+
+    ✅ NEW:
+    - For each created/updated FormAssignment, create decision row (PENDING) so only manager sees first.
+    """
+
+    permission_classes = [permissions.IsAuthenticated, IsSuperAdmin]
+
+    def post(self, request, *args, **kwargs):
+        project_id = request.data.get("project_id")
+        client_id = request.data.get("client_id")
+        pack_ids = request.data.get("pack_ids") or []
+        replace = request.data.get("replace", True)
+
+        if not project_id:
+            raise ValidationError({"project_id": "This field is required."})
+        try:
+            project_id_int = int(project_id)
+        except Exception:
+            raise ValidationError({"project_id": "Invalid project_id"})
+
+        if not isinstance(pack_ids, list) or not pack_ids:
+            raise ValidationError({"pack_ids": "Non-empty list of IDs required."})
+
+        if replace:
+            FormAssignment.objects.filter(project_id=project_id_int).delete()
+
+        packs = FormPack.objects.filter(id__in=pack_ids, is_active=True)
+        created_count = 0
+        updated_count = 0
+        skipped_no_version = 0
+
+        for pack in packs:
+            items = pack.items.select_related("template").all()
+            for item in items:
+                template = item.template
+
+                tv = (
+                    FormTemplateVersion.objects.filter(template=template, is_published=True)
+                    .order_by("-is_default_for_new_responses", "-version")
+                    .first()
+                )
+                if not tv:
+                    skipped_no_version += 1
+                    continue
+
+                usage_type = (item.usage_type or "").strip()
+
+                assignment, created = FormAssignment.objects.update_or_create(
+                    project_id=project_id_int,
+                    template_version=tv,
+                    usage_type=usage_type,
+                    defaults={
+                        "client_id": client_id,
+                        "source_pack": pack,
+                        "visible_to_roles": item.visible_to_roles or [],
+                        "stage_gate": getattr(item, "stage_gate", None) or {},
+                        "is_required": bool(item.is_required),
+                        "is_active": True,
+                    },
+                )
+
+                _ensure_manager_decision(assignment)
+
+                if created:
+                    created_count += 1
+                else:
+                    updated_count += 1
+
+        return Response(
+            {
+                "project_id": project_id_int,
+                "pack_ids": list(packs.values_list("id", flat=True)),
+                "created": created_count,
+                "updated": updated_count,
+                "skipped_no_published_version": skipped_no_version,
+                "note": "Assignments created as PENDING (manager-only) by default.",
+            }
+        )
+
+
+class ManagerDecideAssignmentsAPIView(APIView):
+    """
+    POST /api/forms/manager/decide/
+    Body (supports both):
+      A) bulk:
+        {
+          "project_id": 118,
+          "state": "PUBLISHED_ALL|BASKET|PENDING",
+          "assignment_ids": [1,2,3],
+          "note": "..."
+        }
+      B) per-row:
+        {
+          "project_id": 118,
+          "decisions": [
+             {"assignment_id": 1, "state": "PUBLISHED_ALL", "note": "..."},
+             {"assignment_id": 2, "state": "BASKET"}
+          ]
+        }
+    """
+
+    permission_classes = [permissions.IsAuthenticated, IsManagerOrSuperAdmin]
+
+    def post(self, request, *args, **kwargs):
+        project_id = request.data.get("project_id")
+        if not project_id:
+            raise ValidationError({"project_id": "This field is required."})
+        try:
+            project_id_int = int(project_id)
+        except Exception:
+            raise ValidationError({"project_id": "Invalid project_id"})
+
+        # make sure caller is manager for that project (best-effort)
+        if not _is_manager_user(request, project_id_int=project_id_int):
+            return Response({"detail": "Not allowed"}, status=status.HTTP_403_FORBIDDEN)
+
+        now = timezone.now()
+        user = request.user
+
+        decisions = request.data.get("decisions")
+        state_bulk = (request.data.get("state") or "").strip().upper()
+        ids_bulk = request.data.get("assignment_ids") or []
+        note_bulk = request.data.get("note", "") or ""
+
+        updates = []
+
+        if isinstance(decisions, list) and decisions:
+            for d in decisions:
+                if not isinstance(d, dict):
+                    continue
+                aid = d.get("assignment_id")
+                st = (d.get("state") or "").strip().upper()
+                nt = d.get("note", "") or ""
+                if not aid:
+                    continue
+                updates.append({"assignment_id": aid, "state": st, "note": nt})
+        else:
+            if not state_bulk:
+                raise ValidationError({"state": "state is required (or decisions list)."})
+            if not isinstance(ids_bulk, list) or not ids_bulk:
+                raise ValidationError({"assignment_ids": "Non-empty list required for bulk mode."})
+            for aid in ids_bulk:
+                updates.append({"assignment_id": aid, "state": state_bulk, "note": note_bulk})
+
+        # validate state
+        allowed_states = {x[0] for x in ManagerAssignmentState.choices}
+        for u in updates:
+            if u["state"] not in allowed_states:
+                raise ValidationError(
+                    {"state": f"Invalid state '{u['state']}'. Allowed: {sorted(list(allowed_states))}"}
+                )
+
+        # fetch assignments (must belong to project)
+        a_ids = []
+        for u in updates:
+            try:
+                a_ids.append(int(u["assignment_id"]))
+            except Exception:
+                continue
+
+        assignments = list(
+            FormAssignment.objects.filter(project_id=project_id_int, id__in=a_ids)
+            .select_related("manager_decision")
+        )
+        a_by_id = {a.id: a for a in assignments}
+
+        missing = [x for x in a_ids if x not in a_by_id]
+        if missing:
+            raise ValidationError(
+                {"assignment_ids": f"Assignments not found for project {project_id_int}: {missing}"}
+            )
+
+        changed = 0
+        with transaction.atomic():
+            for u in updates:
+                aid = int(u["assignment_id"])
+                a = a_by_id[aid]
+                _ensure_manager_decision(a)
+
+                dec = a.manager_decision
+                dec.state = u["state"]
+                dec.note = u.get("note") or ""
+                dec.decided_by = user
+                dec.decided_at = now
+                dec.save(update_fields=["state", "note", "decided_by", "decided_at", "updated_at"])
+                changed += 1
+
+        # return updated decisions
+        decisions_qs = ProjectFormManagerDecision.objects.filter(assignment_id__in=a_ids).select_related("decided_by")
+        ser = ProjectFormManagerDecisionSerializer(decisions_qs, many=True, context={"request": request})
+
+        return Response(
+            {
+                "project_id": project_id_int,
+                "updated": changed,
+                "results": ser.data,
+            }
+        )
+
+
+# -----------------------------
+# Baskets (manager flow)
+# -----------------------------
+
+
+def _user_has_basket_access(request, basket: ProjectStageBasket) -> bool:
+    """
+    Basket access if:
+      - superadmin OR manager => yes
+      - any target matches:
+          - USER target user_id == me
+          - ROLE target role_code in my roles
+          - USER_TREE_NODE target: any user_tree_node_id in my nodes (best-effort)
+    """
+    if not basket:
+        return False
+    if request.user.is_staff:
+        return True
+
+    # manager can always see baskets for project
+    if _is_manager_user(request, project_id_int=int(basket.project_id)):
+        return True
+
+    my_roles = _get_user_roles_from_request(request, project_id_int=int(basket.project_id)) or set()
+    my_tree_nodes = _get_user_tree_node_ids_from_request(request)
+
+    targets = list(basket.targets.filter(is_active=True))
+    for t in targets:
+        if t.target_kind == BasketTargetKind.USER and t.user_id == request.user.id:
+            return True
+        if t.target_kind == BasketTargetKind.ROLE:
+            code = (t.role_code or "").strip().upper()
+            if code and code in my_roles:
+                return True
+        if t.target_kind == BasketTargetKind.USER_TREE_NODE:
+            if t.user_tree_node_id and int(t.user_tree_node_id) in my_tree_nodes:
+                return True
+
+    return False
+
+
+class BasketAvailableForProjectAPIView(APIView):
+    """
+    GET /api/forms/baskets/available/?project_id=...
+
+    Returns baskets that current user can access + unlock status.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, *args, **kwargs):
+        project_id = request.query_params.get("project_id")
+        if not project_id:
+            raise ValidationError({"project_id": "This query param is required."})
+        try:
+            project_id_int = int(project_id)
+        except Exception:
+            raise ValidationError({"project_id": "Invalid project_id"})
+
+        baskets = (
+            ProjectStageBasket.objects.filter(project_id=project_id_int, is_active=True)
+            .prefetch_related("items", "targets")
+            .select_related("created_by")
+            .order_by("-id")
+        )
+
+        unlock_ctx = _build_unlock_context(request, project_id_int)
+        out = []
+
+        for b in baskets:
+            if not _user_has_basket_access(request, b):
+                continue
+
+            is_unlocked, reason = _basket_is_unlocked(b, unlock_ctx)
+            row = ProjectStageBasketSerializer(b, context={"request": request}).data
+            row["is_unlocked"] = bool(is_unlocked)
+            row["lock_reason"] = reason
+            out.append(row)
+
+        return Response(
+            {
+                "project_id": project_id_int,
+                "unlock_meta": {
+                    "ok": unlock_ctx.get("ok"),
+                    "error": unlock_ctx.get("error"),
+                    "max_reached_sequence": unlock_ctx.get("max_reached_sequence"),
+                    "latest_reached_stage_id": unlock_ctx.get("latest_reached_stage_id"),
+                    "reached_stage_ids": sorted(list(unlock_ctx.get("reached_stage_ids") or [])),
+                },
+                "results": out,
+            }
+        )
+
+
+class ProjectStageBasketViewSet(viewsets.ModelViewSet):
+    """
+    Manager CRUD for baskets.
+    Router suggestion (add in urls.py):
+      router.register(r"baskets", ProjectStageBasketViewSet, basename="forms-baskets")
+    """
+    queryset = ProjectStageBasket.objects.all().prefetch_related("items", "targets").select_related("created_by")
+    serializer_class = ProjectStageBasketSerializer
+    permission_classes = [permissions.IsAuthenticated, IsManagerOrSuperAdmin]
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        pid = self.request.query_params.get("project_id")
+        if pid:
+            try:
+                qs = qs.filter(project_id=int(pid))
+            except Exception:
+                pass
+        return qs.order_by("-id")
+
+    def perform_create(self, serializer):
+        serializer.save(created_by=self.request.user)
+
+    @action(detail=True, methods=["post"], url_path="set-items")
+    def set_items(self, request, pk=None):
+        """
+        POST /api/forms/baskets/{id}/set-items/
+        Body:
+          {"assignment_ids":[1,2,3], "mark_decision_basket": true}
+        """
+        basket: ProjectStageBasket = self.get_object()
+
+        if int(basket.project_id) != int(request.data.get("project_id", basket.project_id)):
+            # allow but keep safety (optional)
+            pass
+
+        assignment_ids = request.data.get("assignment_ids") or []
+        if not isinstance(assignment_ids, list) or not assignment_ids:
+            raise ValidationError({"assignment_ids": "Non-empty list required."})
+
+        # validate assignments belong to project
+        a_qs = FormAssignment.objects.filter(
+            project_id=basket.project_id, id__in=assignment_ids
+        ).select_related("manager_decision")
+        assignments = list(a_qs)
+        a_by_id = {a.id: a for a in assignments}
+        missing = [int(x) for x in assignment_ids if int(x) not in a_by_id]
+        if missing:
+            raise ValidationError({"assignment_ids": f"Assignments not found for project {basket.project_id}: {missing}"})
+
+        mark_decision_basket = bool(request.data.get("mark_decision_basket", True))
+
+        with transaction.atomic():
+            basket.items.all().delete()
+
+            order = 1
+            for aid in assignment_ids:
+                ProjectStageBasketItem.objects.create(
+                    basket=basket,
+                    assignment=a_by_id[int(aid)],
+                    sort_order=order,
+                    is_required=False,
+                )
+                order += 1
+
+            if mark_decision_basket:
+                for a in assignments:
+                    _ensure_manager_decision(a)
+                    a.manager_decision.state = ManagerAssignmentState.BASKET
+                    a.manager_decision.decided_by = request.user
+                    a.manager_decision.decided_at = timezone.now()
+                    a.manager_decision.note = (a.manager_decision.note or "")[:0]  # keep short/noop
+                    a.manager_decision.save(update_fields=["state", "decided_by", "decided_at", "updated_at"])
+
+        basket.refresh_from_db()
+        return Response(self.get_serializer(basket).data)
+
+    @action(detail=True, methods=["post"], url_path="set-targets")
+    def set_targets(self, request, pk=None):
+        """
+        POST /api/forms/baskets/{id}/set-targets/
+        Body:
+          {
+            "targets": [
+              {"target_kind":"USER","user_id": 10},
+              {"target_kind":"ROLE","role_code":"CHECKER"},
+              {"target_kind":"USER_TREE_NODE","user_tree_node_id":123, "include_children": true}
+            ]
+          }
+        """
+        basket: ProjectStageBasket = self.get_object()
+        targets = request.data.get("targets") or []
+        if not isinstance(targets, list):
+            raise ValidationError({"targets": "targets must be a list."})
+
+        with transaction.atomic():
+            basket.targets.all().delete()
+
+            for t in targets:
+                if not isinstance(t, dict):
+                    continue
+                kind = (t.get("target_kind") or BasketTargetKind.USER).strip().upper()
+
+                if kind not in {x[0] for x in BasketTargetKind.choices}:
+                    raise ValidationError({"target_kind": f"Invalid target_kind {kind}."})
+
+                user_id = t.get("user_id") or t.get("user")
+                user_obj = None
+                if user_id:
+                    try:
+                        user_obj = User.objects.get(id=int(user_id))
+                    except Exception:
+                        raise ValidationError({"user_id": f"Invalid user_id {user_id}."})
+
+                node_id = t.get("user_tree_node_id")
+                role_code = (t.get("role_code") or "").strip()
+                include_children = bool(t.get("include_children", True))
+
+                ProjectStageBasketTarget.objects.create(
+                    basket=basket,
+                    target_kind=kind,
+                    user=user_obj if kind == BasketTargetKind.USER else None,
+                    user_tree_node_id=int(node_id) if (kind == BasketTargetKind.USER_TREE_NODE and node_id) else None,
+                    include_children=include_children,
+                    role_code=role_code if kind == BasketTargetKind.ROLE else "",
+                    is_active=True,
+                )
+
+        basket.refresh_from_db()
+        return Response(self.get_serializer(basket).data)
+
+    @action(detail=True, methods=["post"], url_path="set-flow")
+    def set_flow(self, request, pk=None):
+        """
+        POST /api/forms/baskets/{id}/set-flow/
+        Body:
+          {
+            "flow_mode": "PLANNED|ADHOC|NONE",
+            "planned_steps": [[1,4],[3],[8]]   # parallel groups supported
+          }
+        """
+        basket: ProjectStageBasket = self.get_object()
+
+        flow_mode = (request.data.get("flow_mode") or "PLANNED").strip().upper()
+        planned_steps = request.data.get("planned_steps", [])
+
+        if flow_mode not in ("PLANNED", "ADHOC", "NONE"):
+            raise ValidationError({"flow_mode": "Invalid flow_mode. Use PLANNED/ADHOC/NONE."})
+
+        if flow_mode == "PLANNED":
+            if not isinstance(planned_steps, list) or not planned_steps:
+                raise ValidationError({"planned_steps": "planned_steps must be a non-empty list for PLANNED flow."})
+
+            # validate all ids
+            flat_ids = []
+            for grp in planned_steps:
+                if not isinstance(grp, list) or not grp:
+                    raise ValidationError({"planned_steps": "Each step must be a non-empty list of user_ids."})
+                for uid in grp:
+                    try:
+                        flat_ids.append(int(uid))
+                    except Exception:
+                        raise ValidationError({"planned_steps": f"Invalid user id in planned_steps: {uid}"})
+
+            users = list(User.objects.filter(id__in=flat_ids))
+            uids = {u.id for u in users}
+            missing = [uid for uid in flat_ids if uid not in uids]
+            if missing:
+                raise ValidationError({"planned_steps": f"Invalid user ids: {missing}"})
+
+        else:
+            planned_steps = []
+
+        ProjectStageBasketFlow.objects.update_or_create(
+            basket=basket,
+            defaults={
+                "flow_mode": flow_mode,
+                "planned_steps": planned_steps,
+                "created_by": getattr(basket, "created_by", None) or request.user,
+            },
+        )
+
+        basket.refresh_from_db()
+        return Response(self.get_serializer(basket).data)
+
+    @action(detail=True, methods=["post"], url_path="start-form")
+    def start_form(self, request, pk=None):
+        """
+        POST /api/forms/baskets/{id}/start-form/
+        Body:
+          {
+            "assignment_id": 12,
+            "related_object_type": "BOOKING",
+            "related_object_id": "123",
+            "answers": {... optional ...}
+          }
+
+        Creates a FormResponse tied to basket + assignment.
+        If basket has flow.planned_steps, it creates workflow steps accordingly:
+          [[A,D],[C],[H]]
+        """
+        basket: ProjectStageBasket = self.get_object()
+
+        if not _user_has_basket_access(request, basket):
+            return Response({"detail": "Not allowed for this basket"}, status=status.HTTP_403_FORBIDDEN)
+
+        # unlock check
+        unlock_ctx = _build_unlock_context(request, int(basket.project_id))
+        is_unlocked, reason = _basket_is_unlocked(basket, unlock_ctx)
+        if not is_unlocked:
+            return Response({"detail": "Basket is locked by stage", "lock_reason": reason}, status=423)
+
+        assignment_id = request.data.get("assignment_id")
+        if not assignment_id:
+            raise ValidationError({"assignment_id": "This field is required."})
+        try:
+            assignment_id_int = int(assignment_id)
+        except Exception:
+            raise ValidationError({"assignment_id": "Invalid assignment_id"})
+
+        # ensure assignment belongs to basket
+        item = basket.items.filter(assignment_id=assignment_id_int).select_related(
+            "assignment", "assignment__template_version"
+        ).first()
+        if not item:
+            raise ValidationError({"assignment_id": "This assignment is not part of this basket."})
+
+        assignment = item.assignment
+        template_version = assignment.template_version
+
+        related_object_type = (request.data.get("related_object_type") or "").strip()
+        related_object_id = (request.data.get("related_object_id") or "").strip()
+        answers = request.data.get("answers") or {}
+
+        if answers and not isinstance(answers, dict):
+            raise ValidationError({"answers": "answers must be an object/dict."})
+
+        flow = getattr(basket, "flow", None)
+        planned_steps = []
+        flow_mode = "NONE"
+        if flow and (flow.flow_mode or "").upper() == "PLANNED":
+            planned_steps = flow.planned_steps or []
+            flow_mode = "PLANNED"
+        elif flow and (flow.flow_mode or "").upper() == "ADHOC":
+            flow_mode = "ADHOC"
+
+        with transaction.atomic():
+            resp = FormResponse.objects.create(
+                template_version=template_version,
+                assignment=assignment,
+                basket=basket,
+                stage_id=basket.stage_id,
+                stage_sequence=basket.stage_sequence,
+                client_id=assignment.client_id,
+                project_id=assignment.project_id,
+                related_object_type=related_object_type,
+                related_object_id=related_object_id,
+                submitted_by=request.user,
+                current_owner=request.user,  # will be reset below for PLANNED
+                flow_mode=flow_mode,
+                answers=answers if isinstance(answers, dict) else {},
+            )
+
+            # Planned steps -> create workflow
+            if flow_mode == "PLANNED" and planned_steps:
+                # validate user ids exist
+                flat_ids = []
+                for grp in planned_steps:
+                    for uid in grp or []:
+                        flat_ids.append(int(uid))
+
+                users = list(User.objects.filter(id__in=flat_ids))
+                user_by_id = {u.id: u for u in users}
+                missing = [uid for uid in flat_ids if uid not in user_by_id]
+                if missing:
+                    raise ValidationError({"planned_steps": f"Invalid user ids in flow: {missing}"})
+
+                resp.workflow_steps.all().delete()
+
+                order = 1
+                for grp in planned_steps:
+                    for uid in grp:
+                        FormWorkflowStep.objects.create(
+                            response=resp,
+                            order=order,
+                            user=user_by_id[int(uid)],
+                        )
+                    order += 1
+
+                resp.participants.set(users)
+
+                # if first step has single user => set owner, else keep None (parallel)
+                first_grp = planned_steps[0] if planned_steps else []
+                if isinstance(first_grp, list) and len(first_grp) == 1:
+                    resp.current_owner = user_by_id[int(first_grp[0])]
+                else:
+                    resp.current_owner = None
+
+                resp.save(update_fields=["current_owner", "flow_mode"])
+
+                FormWorkflowAction.objects.create(
+                    response=resp,
+                    from_user=request.user,
+                    to_user=resp.current_owner,
+                    action="START",
+                    decision="NONE",
+                    remark="Started from basket",
+                )
+
+        return Response(FormResponseSerializer(resp, context={"request": request}).data, status=201)
+
+
+# -----------------------------
+# Form Responses + Workflow
+# -----------------------------
+
+
+def _normalize_decision(v):
+    s = (v or "").strip().upper()
+    if s in ("", "NONE"):
+        return "NONE"
+    if s in ("ACCEPT", "APPROVED", "YES", "OK"):
+        return "ACCEPT"
+    if s in ("REJECT", "REJECTED", "NO"):
+        return "REJECT"
+    return "NONE"
+
+
+def _get_planned_current_order(resp_obj: FormResponse):
+    """
+    Current order = smallest order having any incomplete steps.
+    Returns (current_order:int|None, current_users:[User])
+    """
+    steps = list(resp_obj.workflow_steps.all().order_by("order", "id"))
+    incomplete = [s for s in steps if not s.is_completed]
+    if not incomplete:
+        return (None, [])
+    cur_order = min(s.order for s in incomplete)
+    cur_users = [s.user for s in incomplete if s.order == cur_order]
+    return (cur_order, cur_users)
+
+
+def _user_can_act_on_planned(resp_obj: FormResponse, user):
+    """
+    Can act if:
+      - legacy: current_owner == me
+      - OR user is part of the current pending group (parallel supported)
+    """
+    if resp_obj.current_owner_id and resp_obj.current_owner_id == user.id:
+        return True
+
+    cur_order, cur_users = _get_planned_current_order(resp_obj)
+    if cur_order is None:
+        return False
+    return any(u.id == user.id for u in cur_users)
+
+
+class FormResponseViewSet(viewsets.ModelViewSet):
+    """
+    Create/list/update form responses + workflow.
+
+    Filters:
+    - ?project_id=
+    - ?assignment_id=
+    - ?inbox=1         (mine to act)
+    - ?my_submissions=1
+    """
+
+    queryset = FormResponse.objects.select_related(
+        "template_version",
+        "assignment",
+        "basket",
+    ).all()
+    serializer_class = FormResponseSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        p = self.request.query_params
+
+        project_id = p.get("project_id")
+        assignment_id = p.get("assignment_id")
+        inbox = p.get("inbox")
+        my_submissions = p.get("my_submissions")
+
+        if project_id:
+            qs = qs.filter(project_id=project_id)
+        if assignment_id:
+            qs = qs.filter(assignment_id=assignment_id)
+
+        if my_submissions:
+            qs = qs.filter(submitted_by=self.request.user)
+
+        qs = qs.order_by("-id")
+
+        if inbox:
+            # legacy inbox: current_owner = me
+            mine = qs.filter(current_owner=self.request.user)
+
+            # planned inbox: user is in any incomplete step (refine in python to "current order")
+            planned_candidates = (
+                qs.filter(
+                    flow_mode="PLANNED",
+                    workflow_steps__user=self.request.user,
+                    workflow_steps__is_completed=False,
+                )
+                .distinct()
+                .prefetch_related("workflow_steps__user")
+            )
+
+            # refine: only if user is in current pending group
+            refined_ids = []
+            for r in planned_candidates:
+                if _user_can_act_on_planned(r, self.request.user):
+                    refined_ids.append(r.id)
+
+            planned = qs.filter(id__in=refined_ids)
+
+            return (mine | planned).distinct().order_by("-id")
+
+        return qs
+
+    @action(detail=True, methods=["get"], url_path="export-pdf")
+    def export_pdf(self, request, pk=None):
+        resp_obj = self.get_object()
+
+        mode = (request.query_params.get("mode") or "grid").strip().lower()
+        if mode not in ("grid", "list"):
+            mode = "grid"
+
+        try:
+            pdf_bytes = render_form_response_pdf(request, resp_obj, mode=mode)
+        except Exception as exc:
+            return Response(
+                {"detail": "Failed to generate PDF", "error": str(exc)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        template = getattr(resp_obj.template_version, "template", None)
+        code = getattr(template, "code", None) or "FORM"
+        filename = f"{code}_response_{resp_obj.id}.pdf"
+
+        bio = BytesIO(pdf_bytes)
+        bio.seek(0)
+
+        file_resp = FileResponse(
+            bio,
+            as_attachment=True,
+            filename=filename,
+            content_type="application/pdf",
+        )
+        file_resp["Cache-Control"] = "no-store"
+        file_resp["Access-Control-Expose-Headers"] = "Content-Disposition"
+        return file_resp
+
+    @action(detail=True, methods=["post"], url_path="plan-flow")
+    def plan_flow(self, request, pk=None):
+        """
+        POST /api/forms/responses/{id}/plan-flow/
+
+        Supports:
+          A) legacy:
+            {"participant_ids":[7,8,9], ...}
+          B) parallel steps:
+            {"planned_steps":[[A,D],[C],[H]], ...}
+
+        Extra:
+          "remark", "decision", "signature_url"
+        """
+        resp_obj: FormResponse = self.get_object()
+
+        # allow only current owner OR submitter/manager as per your policy
+        if resp_obj.current_owner_id and resp_obj.current_owner_id != request.user.id:
+            return Response(
+                {"detail": "Only current owner can define planned flow (or current_owner must be empty)."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        participant_ids = request.data.get("participant_ids") or []
+        planned_steps = request.data.get("planned_steps")
+
+        # normalize into planned_steps
+        if planned_steps is None:
+            if not isinstance(participant_ids, list) or not participant_ids:
+                raise ValidationError({"participant_ids": "Non-empty list is required (or provide planned_steps)."})
+            planned_steps = [[int(uid)] for uid in participant_ids]
+        else:
+            if not isinstance(planned_steps, list) or not planned_steps:
+                raise ValidationError({"planned_steps": "planned_steps must be a non-empty list."})
+            for grp in planned_steps:
+                if not isinstance(grp, list) or not grp:
+                    raise ValidationError({"planned_steps": "Each step must be a non-empty list of user_ids."})
+
+        # validate users
+        flat_ids = []
+        for grp in planned_steps:
+            for uid in grp:
+                try:
+                    flat_ids.append(int(uid))
+                except Exception:
+                    raise ValidationError({"planned_steps": f"Invalid user id: {uid}"})
+
+        users = list(User.objects.filter(id__in=flat_ids))
+        user_by_id = {u.id: u for u in users}
+        missing = [uid for uid in flat_ids if uid not in user_by_id]
+        if missing:
+            raise ValidationError({"planned_steps": f"Invalid user ids: {missing}"})
+
+        remark = request.data.get("remark", "") or ""
+        decision = _normalize_decision(request.data.get("decision"))
+        signature_url = request.data.get("signature_url", "") or ""
+
+        with transaction.atomic():
+            resp_obj.workflow_steps.all().delete()
+
+            order = 1
+            for grp in planned_steps:
+                for uid in grp:
+                    FormWorkflowStep.objects.create(
+                        response=resp_obj,
+                        order=order,
+                        user=user_by_id[int(uid)],
+                    )
+                order += 1
+
+            resp_obj.participants.set(users)
+            resp_obj.flow_mode = "PLANNED"
+
+            # owner logic:
+            first_grp = planned_steps[0]
+            if len(first_grp) == 1:
+                resp_obj.current_owner = user_by_id[int(first_grp[0])]
+            else:
+                resp_obj.current_owner = None
+
+            resp_obj.save(update_fields=["flow_mode", "current_owner"])
+
+            FormWorkflowAction.objects.create(
+                response=resp_obj,
+                from_user=request.user,
+                to_user=resp_obj.current_owner,
+                action="FORWARD",
+                decision=decision,
+                remark=remark,
+                signature_url=signature_url,
+            )
+
+        return Response(self.get_serializer(resp_obj).data)
+
+    @action(detail=True, methods=["post"], url_path="forward")
+    def forward(self, request, pk=None):
+        """
+        POST /api/forms/responses/{id}/forward/
+
+        PLANNED (parallel supported):
+          - user can act if in current pending group
+          - marks their step complete
+          - when a group fully completes => next group becomes active
+          - when last group completes => COMPLETE (status=SUBMITTED)
+
+        ADHOC:
+          - requires to_user_id
+        """
+        resp_obj: FormResponse = self.get_object()
+
+        remark = request.data.get("remark", "") or ""
+        decision = _normalize_decision(request.data.get("decision"))
+        signature_url = request.data.get("signature_url", "") or ""
+
+        next_user = None
+        action_type = "FORWARD"
+
+        with transaction.atomic():
+            if resp_obj.flow_mode == "PLANNED":
+                # permission
+                if not _user_can_act_on_planned(resp_obj, request.user):
+                    return Response(
+                        {"detail": "You cannot act now (not in current pending step)."},
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
+
+                # mark my step in current order complete
+                cur_order, _cur_users = _get_planned_current_order(resp_obj)
+                if cur_order is None:
+                    return Response({"detail": "Flow already completed."}, status=400)
+
+                my_step = (
+                    resp_obj.workflow_steps.filter(order=cur_order, user=request.user, is_completed=False)
+                    .order_by("id")
+                    .first()
+                )
+                if not my_step:
+                    # already completed by me; allow idempotent-ish
+                    my_step = (
+                        resp_obj.workflow_steps.filter(order=cur_order, user=request.user).order_by("-id").first()
+                    )
+
+                if my_step and not my_step.is_completed:
+                    my_step.is_completed = True
+                    my_step.completed_at = timezone.now()
+                    my_step.save(update_fields=["is_completed", "completed_at"])
+
+                # recompute current pending after my completion
+                cur_order2, cur_users2 = _get_planned_current_order(resp_obj)
+
+                if cur_order2 is None:
+                    action_type = "COMPLETE"
+                    resp_obj.status = "SUBMITTED"
+                    resp_obj.current_owner = None
+                    resp_obj.save(update_fields=["status", "current_owner"])
+                else:
+                    # if current order has a single user, set as current_owner (helps old UI)
+                    if len(cur_users2) == 1:
+                        next_user = cur_users2[0]
+                        resp_obj.current_owner = next_user
+                        resp_obj.save(update_fields=["current_owner"])
+                    else:
+                        resp_obj.current_owner = None
+                        resp_obj.save(update_fields=["current_owner"])
+
+            else:
+                # ADHOC / NONE fallback
+                if resp_obj.current_owner_id and resp_obj.current_owner_id != request.user.id:
+                    return Response(
+                        {"detail": "Only current owner can forward this form."},
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
+
+                to_user_id = request.data.get("to_user_id")
+                if not to_user_id:
+                    raise ValidationError({"to_user_id": "Required for ADHOC forward."})
+
+                try:
+                    next_user = User.objects.get(id=int(to_user_id))
+                except Exception:
+                    raise ValidationError({"to_user_id": "Invalid user id."})
+
+                if not resp_obj.flow_mode or resp_obj.flow_mode == "NONE":
+                    resp_obj.flow_mode = "ADHOC"
+
+                resp_obj.participants.add(next_user)
+                resp_obj.participants.add(request.user)
+
+                resp_obj.current_owner = next_user
+                resp_obj.save(update_fields=["flow_mode", "current_owner"])
+
+            FormWorkflowAction.objects.create(
+                response=resp_obj,
+                from_user=request.user,
+                to_user=next_user,
+                action=action_type,
+                decision=decision,
+                remark=remark,
+                signature_url=signature_url,
+            )
+
+        return Response(self.get_serializer(resp_obj).data)

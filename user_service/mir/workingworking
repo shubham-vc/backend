@@ -1,0 +1,598 @@
+# mir/pdf_export.py
+
+from io import BytesIO
+from datetime import datetime
+import os
+import tempfile
+import subprocess
+
+from django.utils import timezone
+
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.units import inch
+from reportlab.lib import utils
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.platypus import (
+    SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image, PageBreak
+)
+from reportlab.lib.enums import TA_CENTER
+from reportlab.lib.colors import lightgrey, black, whitesmoke
+
+from xml.sax.saxutils import escape as xml_escape
+
+# Try modern pypdf first, fallback PyPDF2
+try:
+    from pypdf import PdfReader, PdfWriter
+except Exception:
+    from PyPDF2 import PdfReader, PdfWriter
+
+# Excel fallback renderer (no libreoffice needed for .xlsx)
+try:
+    import openpyxl
+except Exception:
+    openpyxl = None
+
+
+def _read_file(file_field) -> bytes:
+    """Storage-safe read (works with local + S3-like storage)."""
+    if not file_field:
+        return b""
+    f = file_field
+    f.open("rb")
+    try:
+        return f.read()
+    finally:
+        f.close()
+
+
+def _is_pdf(name: str) -> bool:
+    return (name or "").lower().endswith(".pdf")
+
+
+def _is_image(name: str) -> bool:
+    n = (name or "").lower()
+    return n.endswith(".png") or n.endswith(".jpg") or n.endswith(".jpeg") or n.endswith(".webp")
+
+
+def _is_xlsx(name: str) -> bool:
+    n = (name or "").lower()
+    return n.endswith(".xlsx")
+
+
+def _is_office_other(name: str) -> bool:
+    n = (name or "").lower()
+    # excel .xlsx handled separately via openpyxl
+    return (
+        n.endswith(".doc") or n.endswith(".docx") or
+        n.endswith(".xls") or
+        n.endswith(".ppt") or n.endswith(".pptx")
+    )
+
+
+def _safe_date(d):
+    if not d:
+        return ""
+    if isinstance(d, datetime):
+        try:
+            return timezone.localtime(d).strftime("%d-%m-%Y %I:%M %p")
+        except Exception:
+            return d.strftime("%d-%m-%Y %I:%M %p")
+    return str(d)
+
+
+def _img_from_bytes(img_bytes, max_w, max_h):
+    """Create reportlab Image from bytes with aspect ratio preserved."""
+    bio = BytesIO(img_bytes)
+    img = utils.ImageReader(bio)
+    iw, ih = img.getSize()
+    if iw == 0 or ih == 0:
+        return None
+
+    scale = min(max_w / iw, max_h / ih)
+    w = iw * scale
+    h = ih * scale
+
+    bio2 = BytesIO(img_bytes)
+    return Image(bio2, width=w, height=h)
+
+
+def _header_footer(canvas, doc, title=""):
+    canvas.saveState()
+    canvas.setFont("Helvetica", 9)
+    canvas.drawString(30, 20, f"Generated on: {timezone.now().strftime('%d-%m-%Y %H:%M')}")
+    canvas.drawRightString(A4[0] - 30, 20, f"Page {doc.page}")
+    canvas.restoreState()
+
+
+def _kv_table(rows):
+    data = []
+    for k, v in rows:
+        data.append([f"<b>{k}</b>", v or ""])
+    styles = getSampleStyleSheet()
+    table = Table(
+        [[Paragraph(r[0], styles["Normal"]), Paragraph(str(r[1]), styles["Normal"])] for r in data],
+        colWidths=[2.2 * inch, 4.8 * inch],
+        hAlign="LEFT",
+    )
+    table.setStyle(TableStyle([
+        ("BOX", (0, 0), (-1, -1), 0.6, black),
+        ("INNERGRID", (0, 0), (-1, -1), 0.3, black),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("BACKGROUND", (0, 0), (-1, 0), lightgrey),
+    ]))
+    return table
+
+
+def _sign_block(title, name, sign_bytes, sign_date):
+    styles = getSampleStyleSheet()
+    items = [Paragraph(f"<b>{title}</b>", styles["Normal"])]
+    items.append(Paragraph(f"Name: {name or ''}", styles["Normal"]))
+    items.append(Paragraph(f"Date: {_safe_date(sign_date)}", styles["Normal"]))
+
+    if sign_bytes:
+        img = _img_from_bytes(sign_bytes, max_w=2.2 * inch, max_h=1.0 * inch)
+        if img:
+            items.append(Spacer(1, 6))
+            items.append(img)
+
+    t = Table([[i] for i in items], colWidths=[2.6 * inch])
+    t.setStyle(TableStyle([
+        ("BOX", (0, 0), (-1, -1), 0.6, black),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+    ]))
+    return t
+
+
+def _validate_pdf_bytes(b: bytes) -> bool:
+    if not b:
+        return False
+    try:
+        PdfReader(BytesIO(b), strict=False)
+        return True
+    except Exception:
+        return False
+
+
+def _writer_add_attachment(writer, filename: str, data: bytes):
+    """
+    Embed file inside PDF (Adobe Reader shows in attachments panel).
+    Chrome usually DOES NOT show embedded attachments.
+    """
+    if not data:
+        return
+    try:
+        writer.add_attachment(filename, data)
+        return
+    except Exception:
+        pass
+    try:
+        writer.addAttachment(filename, data)  # very old PyPDF2 fallback
+    except Exception:
+        pass
+
+
+def _find_lo_binary() -> str:
+    # robust: some servers have `soffice`, some have `libreoffice`
+    for cmd in ("soffice", "libreoffice"):
+        try:
+            subprocess.run([cmd, "--version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+            return cmd
+        except Exception:
+            continue
+    return ""
+
+
+def _convert_office_bytes_to_pdf_bytes(original_name: str, original_bytes: bytes) -> bytes:
+    """
+    Convert office bytes into PDF bytes using LibreOffice headless.
+    Returns b"" if conversion fails.
+    """
+    if not original_bytes:
+        return b""
+
+    lo = _find_lo_binary()
+    if not lo:
+        return b""
+
+    safe_name = (original_name or "file").replace("/", "_").replace("\\", "_")
+
+    ext = os.path.splitext(safe_name.lower())[1]
+    # Better filters (especially for excel)
+    if ext in (".xls",):
+        convert_to = "pdf:calc_pdf_Export"
+    elif ext in (".ppt", ".pptx"):
+        convert_to = "pdf:impress_pdf_Export"
+    elif ext in (".doc", ".docx"):
+        convert_to = "pdf:writer_pdf_Export"
+    else:
+        convert_to = "pdf"
+
+    with tempfile.TemporaryDirectory(prefix="mir_lo_") as tmp:
+        in_path = os.path.join(tmp, safe_name)
+        with open(in_path, "wb") as f:
+            f.write(original_bytes)
+
+        out_dir = tmp
+        profile_dir = os.path.join(tmp, "lo_profile")
+        os.makedirs(profile_dir, exist_ok=True)
+
+        cmd = [
+            lo,
+            "--headless",
+            "--nologo",
+            "--nofirststartwizard",
+            f"-env:UserInstallation=file://{profile_dir}",
+            "--convert-to",
+            convert_to,
+            "--outdir",
+            out_dir,
+            in_path,
+        ]
+
+        try:
+            subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except Exception:
+            return b""
+
+        base = os.path.splitext(os.path.basename(in_path))[0]
+        out_path = os.path.join(out_dir, f"{base}.pdf")
+        if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
+            return b""
+
+        with open(out_path, "rb") as f:
+            return f.read()
+
+
+def _image_bytes_to_pdf_bytes(img_bytes: bytes, title: str = "") -> bytes:
+    """Make a 1-page PDF from an image (so Chrome me as a page dikhe)."""
+    if not img_bytes:
+        return b""
+
+    buf = BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=28, rightMargin=28, topMargin=32, bottomMargin=36)
+    styles = getSampleStyleSheet()
+    story = []
+
+    if title:
+        story.append(Paragraph(f"<b>{xml_escape(title)}</b>", styles["Heading3"]))
+        story.append(Spacer(1, 10))
+
+    img = _img_from_bytes(img_bytes, max_w=(A4[0] - 56), max_h=(A4[1] - 120))
+    if not img:
+        return b""
+    story.append(img)
+
+    doc.build(story, onFirstPage=_header_footer, onLaterPages=_header_footer)
+    return buf.getvalue()
+
+
+def _xlsx_bytes_to_pdf_bytes(xlsx_bytes: bytes, title: str = "Excel Attachment") -> bytes:
+    """
+    Render XLSX into PDF pages using openpyxl + reportlab (NO LibreOffice required).
+    """
+    if not xlsx_bytes or openpyxl is None:
+        return b""
+
+    wb = openpyxl.load_workbook(BytesIO(xlsx_bytes), data_only=True)
+
+    buf = BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=28, rightMargin=28, topMargin=32, bottomMargin=36)
+    styles = getSampleStyleSheet()
+    cell_style = ParagraphStyle("cell", parent=styles["Normal"], fontSize=7, leading=8)
+    hdr_style = ParagraphStyle("hdr", parent=styles["Normal"], fontSize=8, leading=9)
+
+    story = []
+    story.append(Paragraph(f"<b>{xml_escape(title)}</b>", styles["Heading2"]))
+    story.append(Spacer(1, 10))
+
+    # Limits to avoid mega PDFs accidentally
+    MAX_ROWS = 200
+    MAX_COLS = 20
+
+    for si, ws in enumerate(wb.worksheets):
+        sheet_name = ws.title or f"Sheet {si+1}"
+
+        story.append(Paragraph(f"<b>Sheet:</b> {xml_escape(sheet_name)}", styles["Heading3"]))
+        story.append(Spacer(1, 6))
+
+        # Find a reasonable used range (values-only)
+        max_row = min(ws.max_row or 1, MAX_ROWS)
+        max_col = min(ws.max_column or 1, MAX_COLS)
+
+        # Build table data
+        data = []
+        # header row = Excel column letters
+        header = []
+        for c in range(1, max_col + 1):
+            col_letter = openpyxl.utils.get_column_letter(c)
+            header.append(Paragraph(xml_escape(col_letter), hdr_style))
+        data.append(header)
+
+        for r in range(1, max_row + 1):
+            row = []
+            for c in range(1, max_col + 1):
+                v = ws.cell(row=r, column=c).value
+                s = "" if v is None else str(v)
+                if len(s) > 200:
+                    s = s[:200] + "…"
+                row.append(Paragraph(xml_escape(s), cell_style))
+            data.append(row)
+
+        usable_w = A4[0] - 56
+        col_w = usable_w / max_col if max_col else usable_w
+        t = Table(
+            data,
+            colWidths=[col_w] * max_col,
+            repeatRows=1,
+            hAlign="LEFT",
+        )
+        t.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), lightgrey),
+            ("TEXTCOLOR", (0, 0), (-1, 0), black),
+            ("BOX", (0, 0), (-1, -1), 0.5, black),
+            ("INNERGRID", (0, 0), (-1, -1), 0.25, black),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [whitesmoke, None]),
+            ("LEFTPADDING", (0, 0), (-1, -1), 3),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 3),
+            ("TOPPADDING", (0, 0), (-1, -1), 2),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+        ]))
+        story.append(t)
+        story.append(PageBreak())
+
+    # remove last extra PageBreak if exists
+    if story and isinstance(story[-1], PageBreak):
+        story.pop()
+
+    doc.build(story, onFirstPage=_header_footer, onLaterPages=_header_footer)
+    return buf.getvalue()
+
+
+def build_mir_pdf(mir, request=None, include_attachments: bool = True) -> bytes:
+    """
+    FINAL Behavior (WIR-style for Chrome):
+    - Main MIR pages (reportlab)
+    - Attachments table
+    - ✅ Attachment content as PAGES:
+        - PDF -> appended pages
+        - Images -> converted to 1-page PDF and appended
+        - XLSX -> rendered to PDF pages (openpyxl) and appended
+        - Other office -> libreoffice convert and append (if installed)
+    - ✅ Also embeds original files inside PDF (Adobe attachment panel).
+    """
+    base_pdf = BytesIO()
+
+    doc = SimpleDocTemplate(
+        base_pdf,
+        pagesize=A4,
+        rightMargin=28,
+        leftMargin=28,
+        topMargin=32,
+        bottomMargin=36,
+        title=f"MIR {mir.mir_number or mir.id}",
+    )
+    styles = getSampleStyleSheet()
+    styles["Title"].alignment = TA_CENTER
+
+    story = []
+
+    ims_title = mir.ims_title or "INTEGRATED MANAGEMENT SYSTEM"
+    report_title = mir.report_title or "MATERIAL INSPECTION REPORT"
+    company_name = mir.company_name or ""
+
+    story.append(Paragraph(f"<b>{ims_title}</b>", styles["Title"]))
+    story.append(Spacer(1, 6))
+    story.append(Paragraph(f"<b>{report_title}</b>", styles["Title"]))
+    if company_name:
+        story.append(Spacer(1, 4))
+        story.append(Paragraph(company_name, styles["Title"]))
+    story.append(Spacer(1, 12))
+
+    if getattr(mir, "logo", None):
+        try:
+            logo_bytes = _read_file(mir.logo)
+            logo_img = _img_from_bytes(logo_bytes, max_w=1.2 * inch, max_h=1.2 * inch)
+            if logo_img:
+                logo_tbl = Table([[logo_img]], colWidths=[A4[0] - 56], hAlign="RIGHT")
+                logo_tbl.setStyle(TableStyle([("ALIGN", (0, 0), (-1, -1), "RIGHT")]))
+                story.insert(0, logo_tbl)
+        except Exception:
+            pass
+
+    story.append(Paragraph("<b>Basic Details</b>", styles["Heading3"]))
+    story.append(Spacer(1, 6))
+    story.append(_kv_table([
+        ("Project ID", str(mir.project_id)),
+        ("MIR No", mir.mir_number),
+        ("Date", _safe_date(getattr(mir, "date", None))),
+        ("Location", getattr(mir, "location", "") or ""),
+        ("Source Type", getattr(mir, "source_type", "") or ""),
+        ("Status", getattr(mir, "status", "") or ""),
+    ]))
+    story.append(Spacer(1, 12))
+
+    story.append(Paragraph("<b>Material Details</b>", styles["Heading3"]))
+    story.append(Spacer(1, 6))
+    story.append(_kv_table([
+        ("Manufacturer Name", getattr(mir, "manufacturer_name", "") or ""),
+        ("Certificate No", getattr(mir, "certificate_no", "") or ""),
+        ("Certificate Date", _safe_date(getattr(mir, "certificate_date", None))),
+        ("Material ID", getattr(mir, "material_id", "") or ""),
+        ("Material Name", getattr(mir, "material_name", "") or ""),
+        ("Unique ID / Serial", getattr(mir, "material_unique_id", "") or ""),
+        ("Specification", getattr(mir, "material_specification", "") or ""),
+        ("Description", getattr(mir, "material_description", "") or ""),
+    ]))
+    story.append(Spacer(1, 12))
+
+    story.append(Paragraph("<b>Inspection / QC</b>", styles["Heading3"]))
+    story.append(Spacer(1, 6))
+    story.append(_kv_table([
+        ("Supplier QC Report No", getattr(mir, "supplier_qc_report_no", "") or ""),
+        ("Supplier QC Report Date", _safe_date(getattr(mir, "supplier_qc_report_date", None))),
+        ("Details of Inspection", getattr(mir, "details_of_inspection", "") or ""),
+        ("Visual Test Result", getattr(mir, "visual_test_result", "") or ""),
+        ("Criteria Test Result", getattr(mir, "criteria_test_result", "") or ""),
+        ("Process Compatibility Test", getattr(mir, "process_compatibility_test", "") or ""),
+        ("Other Required Tests", getattr(mir, "other_required_tests", "") or ""),
+    ]))
+    story.append(Spacer(1, 12))
+
+    story.append(Paragraph("<b>Quantity & Result</b>", styles["Heading3"]))
+    story.append(Spacer(1, 6))
+    story.append(_kv_table([
+        ("Total Qty", str(getattr(mir, "total_qty", "") or "")),
+        ("Min Qty", str(getattr(mir, "min_qty", "") or "")),
+        ("Max Qty", str(getattr(mir, "max_qty", "") or "")),
+        ("Accepted Qty", str(getattr(mir, "accepted_qty", "") or "")),
+        ("Rejected Qty", str(getattr(mir, "rejected_qty", "") or "")),
+        ("Rejection Reason", getattr(mir, "rejection_reason", "") or ""),
+    ]))
+    story.append(Spacer(1, 12))
+
+    story.append(Paragraph("<b>Supplier Test Certificate vs Actual Inspection</b>", styles["Heading3"]))
+    story.append(Spacer(1, 6))
+    story.append(_kv_table([
+        ("Parameter Name", getattr(mir, "stc_parameter_name", "") or ""),
+        ("STC Min Limit", str(getattr(mir, "stc_min_limit", "") or "")),
+        ("STC Max Limit", str(getattr(mir, "stc_max_limit", "") or "")),
+        ("STC Doc Reference", getattr(mir, "stc_doc_reference", "") or ""),
+        ("Inspection Min Limit", str(getattr(mir, "inspection_min_limit", "") or "")),
+        ("Inspection Max Limit", str(getattr(mir, "inspection_max_limit", "") or "")),
+        ("Inspection Actual Value", str(getattr(mir, "inspection_actual_value", "") or "")),
+        ("Inspection Doc Reference", getattr(mir, "inspection_doc_reference", "") or ""),
+    ]))
+    story.append(Spacer(1, 16))
+
+    story.append(Paragraph("<b>Signatures</b>", styles["Heading3"]))
+    story.append(Spacer(1, 8))
+
+    store_bytes = _read_file(getattr(mir, "store_team_sign", None)) if getattr(mir, "store_team_sign", None) else b""
+    qc_bytes = _read_file(getattr(mir, "qc_team_sign", None)) if getattr(mir, "qc_team_sign", None) else b""
+    pi_bytes = _read_file(getattr(mir, "project_incharge_sign", None)) if getattr(mir, "project_incharge_sign", None) else b""
+
+    sign_tbl = Table([[
+        _sign_block("Store Team", getattr(mir, "store_team_name", "") or "", store_bytes, getattr(mir, "store_team_sign_date", None)),
+        _sign_block("QC Team", getattr(mir, "qc_team_name", "") or "", qc_bytes, getattr(mir, "qc_team_sign_date", None)),
+        _sign_block("Project Incharge", getattr(mir, "project_incharge_name", "") or "", pi_bytes, getattr(mir, "project_incharge_sign_date", None)),
+    ]], colWidths=[(A4[0] - 56) / 3] * 3)
+    sign_tbl.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP")]))
+    story.append(sign_tbl)
+
+    # -------- Attachments Table + (later) Append as pages --------
+    embedded_files = []              # list[(filename, bytes)]
+    append_pdf_bytes_list = []       # list[pdf_bytes] -> will be appended as pages at END
+
+    if include_attachments:
+        attachments = list(mir.attachments.all())
+        if attachments:
+            story.append(PageBreak())
+            story.append(Paragraph("<b>Attachments</b>", styles["Heading2"]))
+            story.append(Spacer(1, 10))
+
+            att_rows = [["Name", "Description", "File", "Uploaded"]]
+
+            for a in attachments:
+                fname_full = getattr(a.file, "name", "") or ""
+                fname_only = fname_full.split("/")[-1] if fname_full else ""
+                display = (a.name or fname_only or "Attachment").strip()
+
+                att_rows.append([
+                    display,
+                    getattr(a, "description", "") or "",
+                    fname_only,
+                    _safe_date(getattr(a, "created_at", None)),
+                ])
+
+                # read bytes once
+                try:
+                    original_bytes = _read_file(a.file)
+                except Exception:
+                    original_bytes = b""
+
+                # ✅ embed original file (Adobe me show hoga)
+                embedded_files.append((display or fname_only, original_bytes))
+
+                # ✅ also append content as pages (Chrome-friendly)
+                if not original_bytes:
+                    continue
+
+                if _is_pdf(fname_only) and _validate_pdf_bytes(original_bytes):
+                    append_pdf_bytes_list.append(original_bytes)
+                    continue
+
+                if _is_image(fname_only):
+                    img_pdf = _image_bytes_to_pdf_bytes(original_bytes, title=f"{display}")
+                    if _validate_pdf_bytes(img_pdf):
+                        append_pdf_bytes_list.append(img_pdf)
+                    continue
+
+                if _is_xlsx(fname_only):
+                    # Prefer openpyxl renderer (no server dependency)
+                    xpdf = _xlsx_bytes_to_pdf_bytes(original_bytes, title=f"{display}")
+                    if _validate_pdf_bytes(xpdf):
+                        append_pdf_bytes_list.append(xpdf)
+                        continue
+
+                    # fallback to libreoffice if openpyxl missing/fails
+                    converted_pdf = _convert_office_bytes_to_pdf_bytes(fname_only, original_bytes)
+                    if _validate_pdf_bytes(converted_pdf):
+                        append_pdf_bytes_list.append(converted_pdf)
+                    continue
+
+                if _is_office_other(fname_only):
+                    converted_pdf = _convert_office_bytes_to_pdf_bytes(fname_only, original_bytes)
+                    if _validate_pdf_bytes(converted_pdf):
+                        append_pdf_bytes_list.append(converted_pdf)
+                    continue
+
+            t = Table(att_rows, colWidths=[2.0 * inch, 2.6 * inch, 1.6 * inch, 1.2 * inch])
+            t.setStyle(TableStyle([
+                ("BACKGROUND", (0, 0), (-1, 0), lightgrey),
+                ("BOX", (0, 0), (-1, -1), 0.6, black),
+                ("INNERGRID", (0, 0), (-1, -1), 0.3, black),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("FONTSIZE", (0, 0), (-1, -1), 9),
+            ]))
+            story.append(t)
+            story.append(Spacer(1, 12))
+
+            # No NOTE block (aapko nahi chahiye)
+
+    # Build base pdf (reportlab)
+    doc.build(story, onFirstPage=_header_footer, onLaterPages=_header_footer)
+    base_pdf_bytes = base_pdf.getvalue()
+
+    # If no attachments or no include, return base
+    if not include_attachments:
+        return base_pdf_bytes
+
+    # ✅ Build final writer (embed + append pages)
+    writer = PdfWriter()
+
+    reader_main = PdfReader(BytesIO(base_pdf_bytes), strict=False)
+    for p in reader_main.pages:
+        writer.add_page(p)
+
+    # ✅ Embed originals
+    for (display, b) in embedded_files:
+        if b:
+            _writer_add_attachment(writer, display, b)
+
+    # ✅ Append rendered attachment pages
+    for pdf_bytes in append_pdf_bytes_list:
+        try:
+            r = PdfReader(BytesIO(pdf_bytes), strict=False)
+            for p in r.pages:
+                writer.add_page(p)
+        except Exception:
+            continue
+
+    out = BytesIO()
+    writer.write(out)
+    return out.getvalue()
