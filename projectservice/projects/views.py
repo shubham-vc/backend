@@ -1113,6 +1113,28 @@ class ProjectViewSet(viewsets.ModelViewSet):
     serializer_class = ProjectSerializer
     permission_classes = [permissions.IsAuthenticated]
 
+    def get_queryset(self):
+        qs = Project.objects.all()
+
+        project_category = self.request.query_params.get("project_category")
+        organization_id = self.request.query_params.get("organization_id")
+        company_id = self.request.query_params.get("company_id")
+        entity_id = self.request.query_params.get("entity_id")
+
+        if project_category:
+            qs = qs.filter(project_category=str(project_category).strip().lower())
+
+        if organization_id:
+            qs = qs.filter(organization_id=organization_id)
+
+        if company_id:
+            qs = qs.filter(company_id=company_id)
+
+        if entity_id:
+            qs = qs.filter(entity_id=entity_id)
+
+        return qs
+    
     # ----------------------------
     # Helpers
     # ----------------------------

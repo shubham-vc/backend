@@ -18,13 +18,15 @@ class Command(BaseCommand):
                 created_by=user,
                 parent=None,
                 name="References",
+                defaults={"sequence_no": 0},
             )
 
-            for child_name in DEFAULT_REFERENCE_CHILDREN:
+            for idx, child_name in enumerate(DEFAULT_REFERENCE_CHILDREN, start=1):
                 Folder.objects.get_or_create(
                     created_by=user,
                     parent=references,
                     name=child_name,
+                    defaults={"sequence_no": idx},
                 )
             total += 1
 

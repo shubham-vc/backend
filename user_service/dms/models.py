@@ -34,35 +34,73 @@ class Folder(BaseModel):
         MINIMUM_MANPOWER = "minimum_manpower", "Minimum manpower"
         QC_ASSETS = "qc_assets", "QC assets"
         COMMUNICATION_MATRIX = "communication_matrix", "Communication matrix"
+        ESCALATION_MATRIX = "escalation_matrix", "Escalation matrix"
         BOX_FILE_REGISTER = "box_file_register", "Registers & box files"
 
+    class ProjectCategory(models.TextChoices):
+        BOTH = "both", "Both"
+        GREENFIELD = "greenfield", "Greenfield"
+        BROWNFIELD = "brownfield", "Brownfield"
+
+    org_id = models.CharField(
+        max_length=64,
+        db_index=True,
+        blank=True,
+        default="",
+        help_text="Organization UUID/string from organization service.",
+    )
+
+    project_id = models.CharField(
+        max_length=64,
+        db_index=True,
+        blank=True,
+        default="",
+        help_text="Project UUID/string from project service.",
+    )
+
+    project_category = models.CharField(
+        max_length=20,
+        choices=ProjectCategory.choices,
+        default=ProjectCategory.BOTH,
+        db_index=True,
+        help_text="Folder applicability: greenfield, brownfield, or both.",
+    )
+
     name = models.CharField(max_length=255)
+    sequence_no = models.PositiveIntegerField(default=0, db_index=True)
     folder_kind = models.CharField(
         max_length=48,
         choices=FolderKind.choices,
         default=FolderKind.GENERIC,
         db_index=True,
-        help_text="Frontend rendering hint for special folder behavior.",
     )
-    can_upload_files = models.BooleanField(
-        default=False,
-        help_text="If enabled, folder view shows direct upload action in DMS UI.",
-    )
+    can_upload_files = models.BooleanField(default=False)
     parent = models.ForeignKey(
         "self",
         null=True,
         blank=True,
         on_delete=models.CASCADE,
         related_name="children",
-        db_index=True,  # index requirement
+        db_index=True,
     )
 
+    # class Meta:
+    #     indexes = [
+    #         models.Index(fields=["parent"]),
+    #         models.Index(fields=["created_by", "parent"]),
+    #         models.Index(fields=["parent", "sequence_no", "name"]),
+    #         models.Index(fields=["created_by", "parent", "sequence_no", "name"]),
+    #     ]
+    #     ordering = ["sequence_no", "name"]
+    
     class Meta:
         indexes = [
-            models.Index(fields=["parent"]),
-            models.Index(fields=["created_by", "parent"]),
+            models.Index(fields=["org_id", "project_id"]),
+            models.Index(fields=["org_id", "project_id", "parent"]),
+            models.Index(fields=["org_id", "project_id", "project_category"]),
+            models.Index(fields=["parent", "sequence_no", "name"]),
         ]
-        ordering = ["name"]
+        ordering = ["sequence_no", "name"]
 
     def __str__(self):
         return self.name
@@ -150,11 +188,17 @@ class Draft(BaseModel):
 
 
 # Resource register module (template + transactional entries).
-from .manpower_models import MinimumManpowerEntry, MinimumManpowerTemplate  # noqa: E402, F401
+from .manpower_models import (
+    MinimumManpowerEntry,
+    MinimumManpowerTemplate,
+)  # noqa: E402, F401
 from .qc_asset_models import QCAssetEntry, QCAssetTemplate  # noqa: E402, F401
 from .construction_programs_models import (  # noqa: E402, F401
     MeetingType,
     MinutesOfMeeting,
     MinutesOfMeetingAttachment,
 )
-from .box_file_models import BoxFileRegisterRow, BoxFileRowAttachment  # noqa: E402, F401
+from .box_file_models import (
+    BoxFileRegisterRow,
+    BoxFileRowAttachment,
+)  # noqa: E402, F401

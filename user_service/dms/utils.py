@@ -24,6 +24,7 @@ def build_folder_tree(folders):
             "id": str(f.id),
             "name": f.name,
             "parent": str(f.parent_id) if f.parent_id else None,
+            "sequence_no": f.sequence_no,
             "created_at": f.created_at,
             "children": [],
         }
@@ -37,7 +38,7 @@ def build_folder_tree(folders):
 
     return roots
 
-
+    
 def get_user_folder_descendants(user, folder):
     """
     Returns queryset containing folder + all descendants for this user.

@@ -1723,24 +1723,95 @@ from user_service import settings
 
 
 class UsersByOrganizationAPIView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request):
         organization_id = request.query_params.get("organization_id")
-
         if not organization_id:
-            return Response({"error": "organization_id required"}, status=400)
+            return Response(
+                {"detail": "organization_id is required"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
-        # 🔥 Call project service
-        project_service_url = f"{settings.PROJECT_SERVICE_URL}/projects/by-organization/{organization_id}/"
+        try:
+            organization_id_int = int(organization_id)
+        except (TypeError, ValueError):
+            return Response(
+                {"detail": "organization_id must be an integer"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
-        response = requests.get(project_service_url)
+        base = str(settings.PROJECT_SERVICE_URL).rstrip("/")
+        project_service_url = f"{base}/projects/by-organization/{organization_id_int}/"
 
-        if response.status_code != 200:
-            return Response({"error": "Failed to fetch projects"}, status=500)
+        headers = {}
+        auth_header = request.META.get("HTTP_AUTHORIZATION")
+        if auth_header:
+            headers["Authorization"] = auth_header
 
-        project_ids = response.json()
+        try:
+            resp = requests.get(project_service_url, headers=headers, timeout=10)
+            resp.raise_for_status()
+        except requests.RequestException:
+            return Response(
+                {"detail": "Failed to fetch projects for organization."},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
 
-        users = User.objects.filter(project_id__in=project_ids)
+        project_payload = resp.json()
+        if isinstance(project_payload, list):
+            if project_payload and isinstance(project_payload[0], dict):
+                project_ids = [p.get("id") for p in project_payload if p.get("id") is not None]
+            else:
+                project_ids = [p for p in project_payload if p is not None]
+        else:
+            project_ids = []
 
-        serializer = UserSerializer(users, many=True)
-        return Response(serializer.data)
+        if not project_ids:
+            return Response([], status=status.HTTP_200_OK)
+
+        roles_prefetch = Prefetch(
+            "roles",
+            queryset=UserAccessRole.objects.only("id", "role", "user_access_id"),
+        )
+        access_qs = (
+            UserAccess.objects.filter(project_id__in=project_ids, active=True)
+            .select_related("user")
+            .prefetch_related(roles_prefetch)
+        )
+
+        roles_by_user = defaultdict(set)
+        user_ids = set()
+        for access in access_qs:
+            if not access.user_id:
+                continue
+            user_ids.add(access.user_id)
+            for role_row in access.roles.all():
+                if role_row.role:
+                    roles_by_user[access.user_id].add(str(role_row.role).upper())
+
+        users = User.objects.filter(id__in=user_ids, is_active=True, has_access=True).order_by(
+            "username"
+        )
+
+        role_priority = [
+            "ADMIN",
+            "PROJECT_HEAD",
+            "PROJECT_MANAGER",
+            "SUPERVISOR",
+            "CHECKER",
+            "MAKER",
+            "STAFF",
+            "SECURITY_GUARD",
+            "INTIALIZER",
+        ]
+        serializer = SimpleUserSerializer(
+            users,
+            many=True,
+            context={
+                "request": request,
+                "roles_by_user": roles_by_user,
+                "role_priority": role_priority,
+            },
+        )
+        return Response(serializer.data, status=status.HTTP_200_OK)

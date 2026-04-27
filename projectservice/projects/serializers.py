@@ -868,6 +868,7 @@ class ProjectSerializer(serializers.ModelSerializer):
             "organization_id",
             "company_id",
             "entity_id",
+            "project_category",
             "image",
             "created_by",
             "buildings",

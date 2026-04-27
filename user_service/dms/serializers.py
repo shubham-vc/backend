@@ -1,32 +1,104 @@
+from django.db.models import Sum, Q
 from rest_framework import serializers
 
-from .manpower_models import ManpowerScope, MinimumManpowerEntry, MinimumManpowerTemplate
+from .manpower_models import (
+    ManpowerScope,
+    MinimumManpowerEntry,
+    MinimumManpowerTemplate,
+)
 from .models import Folder, Document, DocumentFile, Draft
 from .qc_asset_models import QCAssetEntry, QCAssetTemplate
 from .construction_programs_models import MinutesOfMeeting, MinutesOfMeetingAttachment
-from .box_file_models import BoxFileRegisterRow, BoxFileRowAttachment, folder_accepts_box_file_register
+from .box_file_models import (
+    BoxFileRegisterRow,
+    BoxFileRowAttachment,
+    folder_accepts_box_file_register,
+)
+
+
+def _folder_owner_display(obj):
+    user = getattr(obj, "created_by", None)
+    if not user:
+        return ""
+    return getattr(user, "username", "") or ""
+
+
+def _folder_tree_total_size(folder):
+    pending = [folder.id]
+    seen = set()
+    folder_ids = []
+    while pending:
+        current = pending.pop(0)
+        if current in seen:
+            continue
+        seen.add(current)
+        folder_ids.append(current)
+        child_ids = list(
+            Folder.objects.filter(
+                created_by=folder.created_by, parent_id=current
+            ).values_list("id", flat=True)
+        )
+        pending.extend(child_ids)
+
+    total = (
+        DocumentFile.objects.filter(
+            created_by=folder.created_by, folder_id__in=folder_ids
+        ).aggregate(total_size=Sum("size"))["total_size"]
+        or 0
+    )
+    return int(total)
 
 
 class FolderCreateSerializer(serializers.ModelSerializer):
+    created_by = serializers.SerializerMethodField()
+    size = serializers.SerializerMethodField()
+
     class Meta:
         model = Folder
-        fields = ["id", "name", "parent", "folder_kind", "can_upload_files", "created_at"]
+        fields = [
+            "id",
+            "org_id",
+            "project_id",
+            "project_category",
+            "name",
+            "parent",
+            "sequence_no",
+            "folder_kind",
+            "can_upload_files",
+            "created_by",
+            "size",
+            "created_at",
+        ]
         read_only_fields = ["id", "created_at"]
+
+    def get_created_by(self, obj):
+        return _folder_owner_display(obj)
+
+    def get_size(self, obj):
+        return _folder_tree_total_size(obj)
 
 
 class FolderNestedSerializer(serializers.ModelSerializer):
     children = serializers.SerializerMethodField()
     documents = serializers.SerializerMethodField()
     files = serializers.SerializerMethodField()
+    created_by = serializers.SerializerMethodField()
+    size = serializers.SerializerMethodField()
 
     class Meta:
         model = Folder
         fields = [
             "id",
+            "org_id",
+            "project_id",
+            "project_category",
             "name",
             "parent",
+            "sequence_no",
             "folder_kind",
             "can_upload_files",
+            "created_by",
+            "size",
             "created_at",
             "children",
             "documents",
@@ -34,7 +106,25 @@ class FolderNestedSerializer(serializers.ModelSerializer):
         ]
 
     def get_children(self, obj):
-        qs = obj.children.filter(created_by=obj.created_by).order_by("name")
+        request = self.context.get("request")
+        project_category = ""
+
+        if request:
+            project_category = (
+                (request.query_params.get("project_category") or "").strip().lower()
+            )
+
+        qs = obj.children.filter(
+            org_id=obj.org_id,
+            project_id=obj.project_id,
+        ).order_by("sequence_no", "name")
+
+        if project_category in ("greenfield", "brownfield"):
+            qs = qs.filter(
+                Q(project_category=project_category)
+                | Q(project_category=Folder.ProjectCategory.BOTH)
+            )
+
         return FolderNestedSerializer(qs, many=True, context=self.context).data
 
     def get_documents(self, obj):
@@ -44,6 +134,12 @@ class FolderNestedSerializer(serializers.ModelSerializer):
     def get_files(self, obj):
         files = obj.files.filter(created_by=obj.created_by).order_by("-uploaded_at")
         return DocumentFileSerializer(files, many=True, context=self.context).data
+
+    def get_created_by(self, obj):
+        return _folder_owner_display(obj)
+
+    def get_size(self, obj):
+        return _folder_tree_total_size(obj)
 
 
 class DocumentSerializer(serializers.ModelSerializer):
@@ -196,7 +292,13 @@ class MinimumManpowerEntrySerializer(serializers.ModelSerializer):
             "created_at",
             "updated_at",
         ]
-        read_only_fields = ["id", "created_by", "updated_by", "created_at", "updated_at"]
+        read_only_fields = [
+            "id",
+            "created_by",
+            "updated_by",
+            "created_at",
+            "updated_at",
+        ]
 
 
 class QCAssetEntrySerializer(serializers.ModelSerializer):
@@ -216,7 +318,13 @@ class QCAssetEntrySerializer(serializers.ModelSerializer):
             "created_at",
             "updated_at",
         ]
-        read_only_fields = ["id", "created_by", "updated_by", "created_at", "updated_at"]
+        read_only_fields = [
+            "id",
+            "created_by",
+            "updated_by",
+            "created_at",
+            "updated_at",
+        ]
 
 
 def _validate_mmr_deployment(value):
@@ -243,12 +351,24 @@ class ResourceRegisterSaveLineSerializer(serializers.Serializer):
     entry_id = serializers.IntegerField(required=False, allow_null=True)
     is_custom = serializers.BooleanField(required=False, default=False)
     position = serializers.CharField(required=False, allow_blank=True, max_length=500)
-    min_experience_years = serializers.CharField(required=False, allow_blank=True, max_length=128)
-    required_number = serializers.CharField(required=False, allow_blank=True, max_length=128)
-    description = serializers.CharField(required=False, allow_blank=True, max_length=255)
-    minimum_number = serializers.CharField(required=False, allow_blank=True, max_length=128)
-    deployment = serializers.CharField(required=False, allow_blank=True, allow_null=True, max_length=1)
-    actual_deployment = serializers.CharField(required=False, allow_blank=True, allow_null=True, max_length=255)
+    min_experience_years = serializers.CharField(
+        required=False, allow_blank=True, max_length=128
+    )
+    required_number = serializers.CharField(
+        required=False, allow_blank=True, max_length=128
+    )
+    description = serializers.CharField(
+        required=False, allow_blank=True, max_length=255
+    )
+    minimum_number = serializers.CharField(
+        required=False, allow_blank=True, max_length=128
+    )
+    deployment = serializers.CharField(
+        required=False, allow_blank=True, allow_null=True, max_length=1
+    )
+    actual_deployment = serializers.CharField(
+        required=False, allow_blank=True, allow_null=True, max_length=255
+    )
     actual_count = serializers.IntegerField(required=False, allow_null=True)
     remark = serializers.CharField(required=False, allow_blank=True, default="")
 
@@ -263,8 +383,12 @@ class ResourceRegisterSaveSerializer(serializers.Serializer):
     org_id = serializers.CharField(max_length=64)
     project_id = serializers.CharField(max_length=64)
     scope = serializers.ChoiceField(choices=ManpowerScope.choices)
-    minimum_manpower = ResourceRegisterSaveLineSerializer(many=True, required=False, default=list)
-    qc_assets = ResourceRegisterSaveLineSerializer(many=True, required=False, default=list)
+    minimum_manpower = ResourceRegisterSaveLineSerializer(
+        many=True, required=False, default=list
+    )
+    qc_assets = ResourceRegisterSaveLineSerializer(
+        many=True, required=False, default=list
+    )
 
 
 class MinimumManpowerRegisterLineSerializer(serializers.Serializer):
@@ -272,10 +396,18 @@ class MinimumManpowerRegisterLineSerializer(serializers.Serializer):
     entry_id = serializers.IntegerField(required=False, allow_null=True)
     is_custom = serializers.BooleanField(required=False, default=False)
     position = serializers.CharField(required=False, allow_blank=True, max_length=500)
-    min_experience_years = serializers.CharField(required=False, allow_blank=True, max_length=128)
-    required_number = serializers.CharField(required=False, allow_blank=True, max_length=128)
-    deployment = serializers.CharField(required=False, allow_blank=True, allow_null=True, max_length=1)
-    actual_deployment = serializers.CharField(required=False, allow_blank=True, allow_null=True, max_length=255)
+    min_experience_years = serializers.CharField(
+        required=False, allow_blank=True, max_length=128
+    )
+    required_number = serializers.CharField(
+        required=False, allow_blank=True, max_length=128
+    )
+    deployment = serializers.CharField(
+        required=False, allow_blank=True, allow_null=True, max_length=1
+    )
+    actual_deployment = serializers.CharField(
+        required=False, allow_blank=True, allow_null=True, max_length=255
+    )
     remark = serializers.CharField(required=False, allow_blank=True, default="")
 
     def validate_deployment(self, value):
@@ -290,7 +422,9 @@ class MinimumManpowerRegisterLineSerializer(serializers.Serializer):
             return attrs
         if not attrs.get("is_custom"):
             raise serializers.ValidationError(
-                {"template_id": "Required for template rows, or set is_custom with null template_id."}
+                {
+                    "template_id": "Required for template rows, or set is_custom with null template_id."
+                }
             )
         return attrs
 
@@ -306,8 +440,12 @@ class QCAssetsRegisterLineSerializer(serializers.Serializer):
     template_id = serializers.IntegerField(required=False, allow_null=True)
     entry_id = serializers.IntegerField(required=False, allow_null=True)
     is_custom = serializers.BooleanField(required=False, default=False)
-    description = serializers.CharField(required=False, allow_blank=True, max_length=255)
-    minimum_number = serializers.CharField(required=False, allow_blank=True, max_length=128)
+    description = serializers.CharField(
+        required=False, allow_blank=True, max_length=255
+    )
+    minimum_number = serializers.CharField(
+        required=False, allow_blank=True, max_length=128
+    )
     actual_count = serializers.IntegerField(required=False, allow_null=True)
     remark = serializers.CharField(required=False, allow_blank=True, default="")
 
@@ -317,7 +455,9 @@ class QCAssetsRegisterLineSerializer(serializers.Serializer):
             return attrs
         if not attrs.get("is_custom"):
             raise serializers.ValidationError(
-                {"template_id": "Required for template rows, or set is_custom with null template_id."}
+                {
+                    "template_id": "Required for template rows, or set is_custom with null template_id."
+                }
             )
         return attrs
 

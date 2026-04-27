@@ -13,6 +13,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.decorators import action
+from rest_framework.exceptions import ValidationError
 
 from .models import Folder, Document, DocumentFile, Draft
 from .box_file_models import BoxFileRegisterRow, folder_accepts_box_file_register
@@ -75,24 +76,64 @@ def _resolve_org_filter(query_params, user):
 
 
 class FolderViewSet(viewsets.ModelViewSet):
-    permission_classes = [IsAuthenticated, IsOwner]
+    permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        return Folder.objects.filter(created_by=self.request.user).select_related(
-            "parent"
-        )
+        qs = Folder.objects.select_related("parent")
 
+        org_id = (self.request.query_params.get("org_id") or "").strip()
+        project_id = (self.request.query_params.get("project_id") or "").strip()
+        project_category = (
+            self.request.query_params.get("project_category") or ""
+        ).strip().lower()
+
+        if org_id:
+            qs = qs.filter(org_id=org_id)
+
+        if project_id:
+            qs = qs.filter(project_id=project_id)
+
+        # IMPORTANT:
+        # Legacy fallback. If frontend does not send org_id/project_id,
+        # show only current user's old folders, not everyone else's folders.
+        if not org_id and not project_id:
+            qs = qs.filter(created_by=self.request.user)
+
+        if project_category in ("greenfield", "brownfield"):
+            qs = qs.filter(
+                Q(project_category=project_category)
+                | Q(project_category=Folder.ProjectCategory.BOTH)
+            )
+
+        return qs.order_by("sequence_no", "name")
+    
     def get_serializer_class(self):
         if self.action in ["retrieve"]:
             return FolderNestedSerializer
         return FolderCreateSerializer
 
     def perform_create(self, serializer):
+        org_id = str(serializer.validated_data.get("org_id") or "").strip()
+        project_id = str(serializer.validated_data.get("project_id") or "").strip()
+
+        if not org_id or not project_id:
+            raise ValidationError({
+                "detail": "org_id and project_id are required for DMS folder creation."
+            })
+
         serializer.save(created_by=self.request.user)
+        
+    def perform_update(self, serializer):
+        instance = self.get_object()
+
+        serializer.save(
+            org_id=instance.org_id,
+            project_id=instance.project_id,
+        )
 
     def list(self, request, *args, **kwargs):
         # GET /folders/ -> root folders
-        roots = self.get_queryset().filter(parent__isnull=True).order_by("name")
+        roots = self.get_queryset().filter(parent__isnull=True).order_by("sequence_no", "name")
         data = FolderCreateSerializer(
             roots, many=True, context={"request": request}
         ).data
@@ -113,7 +154,7 @@ class FolderViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=["get"], url_path="tree")
     def tree(self, request):
-        qs = self.get_queryset().order_by("name")
+        qs = self.get_queryset().order_by("sequence_no", "name")
         tree = build_folder_tree(qs)
         return Response(tree)
 

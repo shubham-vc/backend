@@ -52,6 +52,7 @@ ALLOWED_HOSTS = [
     "192.168.78.214",
     "192.168.78.48",
     "192.168.1.30",
+    "192.168.29.34", #Rugved
 ]
 
 
@@ -99,6 +100,7 @@ INSTALLED_APPS = [
     "corsheaders",
     "dms",
     "vendors",
+    "RBAC",
 ]
 
 MIDDLEWARE = [
@@ -186,6 +188,11 @@ CORS_ALLOWED_ORIGINS = [
     "http://127.0.0.1:8002",
     "http://127.0.0.1:8003",
     "http://127.0.0.1:8000",
+    "http://192.168.29.34:3000",
+    "http://192.168.29.34:8000",
+    "http://192.168.29.34:8001",
+    "http://192.168.29.34:8002",
+    "http://192.168.29.34:8003"
 ]
 
 CSRF_TRUSTED_ORIGINS = ["https://konstruct.world", "https://www.konstruct.world"]

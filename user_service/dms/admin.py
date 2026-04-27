@@ -33,11 +33,11 @@ class MinutesOfMeetingAdmin(admin.ModelAdmin):
 
 @admin.register(Folder)
 class FolderAdmin(admin.ModelAdmin):
-    list_display = ("id", "name", "folder_kind", "parent", "can_upload_files", "created_by", "created_at")
+    list_display = ("id", "name", "sequence_no", "folder_kind", "parent", "can_upload_files", "created_by", "created_at")
     list_filter = ("folder_kind", "can_upload_files", "created_at")
     search_fields = ("name", "created_by__username")
-    ordering = ("name", "created_at")
-    list_editable = ("folder_kind", "can_upload_files")
+    ordering = ("parent", "sequence_no", "name", "created_at")
+    list_editable = ("sequence_no", "folder_kind", "can_upload_files")
     readonly_fields = ("created_at",)
 
     def get_queryset(self, request):

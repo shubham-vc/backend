@@ -22,14 +22,23 @@ class ClientPurpose(models.Model):
 
 
 
-
-
-
 class Project(models.Model):
+    
+    class ProjectCategory(models.TextChoices):
+        GREENFIELD = "greenfield", "Greenfield"
+        BROWNFIELD = "brownfield", "Brownfield"
+    
     name = models.CharField(max_length=100)
     organization_id = models.IntegerField(null=False, blank=False)
     company_id = models.IntegerField(null=True, blank=True)
     entity_id = models.IntegerField(null=True, blank=True)
+    project_category = models.CharField(
+        max_length=20,
+        choices=ProjectCategory.choices,
+        default=ProjectCategory.GREENFIELD,
+        db_index=True,
+        help_text="Project type used by DMS/QHSE to decide Greenfield/Brownfield folder structure.",
+    )
     image = models.ImageField(upload_to='project_images/', default='project_images/Project.png')
     created_by = models.IntegerField()
     skip_supervisory = models.BooleanField(default=False)
@@ -43,7 +52,11 @@ class Project(models.Model):
             raise ValidationError('At least one of organization_id, company_id, or entity_id must be set.')
 
     def __str__(self):
-        return f"{self.name} (Org: {self.organization_id}, Co: {self.company_id}, Ent: {self.entity_id})"
+        return (
+            f"{self.name} "
+            f"({self.project_category}, Org: {self.organization_id}, "
+            f"Co: {self.company_id}, Ent: {self.entity_id})"
+        )
 
 
 

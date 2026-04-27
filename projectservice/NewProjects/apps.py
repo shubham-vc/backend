@@ -1,6 +1,6 @@
 from django.apps import AppConfig
 
 
-class DocumentManagerConfig(AppConfig):
+class NewprojectsConfig(AppConfig):
     default_auto_field = 'django.db.models.BigAutoField'
-    name = 'document_manager'
+    name = 'NewProjects'
