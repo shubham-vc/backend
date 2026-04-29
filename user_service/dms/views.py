@@ -3,7 +3,8 @@ from datetime import timedelta
 from typing import Optional
 
 from django.db import DatabaseError, IntegrityError
-from django.db.models import Q
+from django.db.models import Q, F, Value, IntegerField
+from django.db.models.functions import Coalesce
 from django.http import QueryDict
 from django.utils import timezone
 from rest_framework import mixins, status, viewsets
@@ -89,40 +90,91 @@ class FolderViewSet(viewsets.ModelViewSet):
 
         if org_id:
             qs = qs.filter(org_id=org_id)
+        else:
+            qs = qs.filter(created_by=self.request.user)
 
         if project_id:
-            qs = qs.filter(project_id=project_id)
-
-        # IMPORTANT:
-        # Legacy fallback. If frontend does not send org_id/project_id,
-        # show only current user's old folders, not everyone else's folders.
-        if not org_id and not project_id:
-            qs = qs.filter(created_by=self.request.user)
+            qs = qs.filter(
+                Q(project_id="") |
+                Q(project_id__isnull=True) |
+                Q(project_id=project_id)
+            )
+        else:
+            qs = qs.filter(Q(project_id="") | Q(project_id__isnull=True))
 
         if project_category in ("greenfield", "brownfield"):
             qs = qs.filter(
-                Q(project_category=project_category)
-                | Q(project_category=Folder.ProjectCategory.BOTH)
+                Q(project_category=project_category) |
+                Q(project_category=Folder.ProjectCategory.BOTH)
             )
 
-        return qs.order_by("sequence_no", "name")
+        if project_category == "greenfield":
+            qs = qs.annotate(
+                effective_sequence_no=Coalesce(
+                    "greenfield_sequence_no",
+                    "sequence_no",
+                    Value(0),
+                    output_field=IntegerField(),
+                )
+            )
+        elif project_category == "brownfield":
+            qs = qs.annotate(
+                effective_sequence_no=Coalesce(
+                    "brownfield_sequence_no",
+                    "sequence_no",
+                    Value(0),
+                    output_field=IntegerField(),
+                )
+            )
+        else:
+            qs = qs.annotate(
+                effective_sequence_no=Coalesce(
+                    "sequence_no",
+                    Value(0),
+                    output_field=IntegerField(),
+                )
+            )
+
+        return qs.order_by("effective_sequence_no", "name")
+    
     
     def get_serializer_class(self):
         if self.action in ["retrieve"]:
             return FolderNestedSerializer
         return FolderCreateSerializer
 
+
     def perform_create(self, serializer):
         org_id = str(serializer.validated_data.get("org_id") or "").strip()
         project_id = str(serializer.validated_data.get("project_id") or "").strip()
+        parent = serializer.validated_data.get("parent")
 
-        if not org_id or not project_id:
+        if not org_id:
             raise ValidationError({
-                "detail": "org_id and project_id are required for DMS folder creation."
+                "detail": "org_id is required for DMS folder creation."
             })
 
-        serializer.save(created_by=self.request.user)
+        if parent:
+            if str(parent.org_id) != org_id:
+                raise ValidationError({
+                    "parent": "Parent folder must belong to the same organization."
+                })
+
+            parent_project_id = str(parent.project_id or "").strip()
+
+            # If parent is project-specific, child must stay inside same project.
+            if parent_project_id and project_id != parent_project_id:
+                raise ValidationError({
+                    "project_id": "Child folder must use same project_id as project-specific parent."
+                })
+
+        serializer.save(
+            created_by=self.request.user,
+            org_id=org_id,
+            project_id=project_id,
+        )  
         
+         
     def perform_update(self, serializer):
         instance = self.get_object()
 
@@ -133,7 +185,7 @@ class FolderViewSet(viewsets.ModelViewSet):
 
     def list(self, request, *args, **kwargs):
         # GET /folders/ -> root folders
-        roots = self.get_queryset().filter(parent__isnull=True).order_by("sequence_no", "name")
+        roots = self.get_queryset().filter(parent__isnull=True)
         data = FolderCreateSerializer(
             roots, many=True, context={"request": request}
         ).data
@@ -154,7 +206,7 @@ class FolderViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=["get"], url_path="tree")
     def tree(self, request):
-        qs = self.get_queryset().order_by("sequence_no", "name")
+        qs = self.get_queryset()
         tree = build_folder_tree(qs)
         return Response(tree)
 
@@ -169,11 +221,29 @@ class DocumentViewSet(
     permission_classes = [IsAuthenticated, IsOwner]
 
     def get_queryset(self):
-        return Document.objects.filter(created_by=self.request.user).select_related(
-            "folder"
-        )
+        qs = Document.objects.select_related("folder")
+
+        org_id = (self.request.query_params.get("org_id") or "").strip()
+        project_id = (self.request.query_params.get("project_id") or "").strip()
+
+        if org_id and project_id:
+            qs = qs.filter(org_id=org_id, project_id=project_id)
+        else:
+            qs = qs.filter(created_by=self.request.user)
+
+        return qs
 
     def perform_create(self, serializer):
+        org_id = str(serializer.validated_data.get("org_id") or "").strip()
+        project_id = str(serializer.validated_data.get("project_id") or "").strip()
+        folder = serializer.validated_data.get("folder")
+
+        if not org_id or not project_id:
+            raise ValidationError({"detail": "org_id and project_id are required."})
+
+        if folder and str(folder.org_id) != org_id:
+            raise ValidationError({"folder": "Invalid folder for this organization."})
+
         serializer.save(created_by=self.request.user)
 
 
@@ -183,28 +253,50 @@ class FileUploadView(APIView):
 
     def post(self, request):
         serializer = DocumentFileUploadSerializer(
-            data=request.data, context={"request": request}
+            data=request.data,
+            context={"request": request}
         )
         serializer.is_valid(raise_exception=True)
 
         folder = serializer.validated_data["folder"]
-        if folder.created_by_id != request.user.id:
+        org_id = str(serializer.validated_data.get("org_id") or "").strip()
+        project_id = str(serializer.validated_data.get("project_id") or "").strip()
+
+        if str(folder.org_id) != org_id:
             return Response(
-                {"detail": "Invalid folder."}, status=status.HTTP_403_FORBIDDEN
+                {"detail": "Invalid folder organization."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        folder_project_id = str(folder.project_id or "").strip()
+        if folder_project_id and folder_project_id != project_id:
+            return Response(
+                {"detail": "Invalid project for this folder."},
+                status=status.HTTP_403_FORBIDDEN,
             )
 
         instance = serializer.save(created_by=request.user)
+
         return Response(
             DocumentFileSerializer(instance, context={"request": request}).data,
             status=status.HTTP_201_CREATED,
         )
 
-
 class FileDetailView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get_object(self, request, pk):
-        return DocumentFile.objects.get(pk=pk, created_by=request.user)
+        qs = DocumentFile.objects.all()
+
+        org_id = (request.query_params.get("org_id") or "").strip()
+        project_id = (request.query_params.get("project_id") or "").strip()
+
+        if org_id and project_id:
+            qs = qs.filter(org_id=org_id, project_id=project_id)
+        else:
+            qs = qs.filter(created_by=request.user)
+
+        return qs.get(pk=pk)
 
     def get(self, request, pk):
         obj = self.get_object(request, pk)

@@ -33,15 +33,161 @@ class MinutesOfMeetingAdmin(admin.ModelAdmin):
 
 @admin.register(Folder)
 class FolderAdmin(admin.ModelAdmin):
-    list_display = ("id", "name", "sequence_no", "folder_kind", "parent", "can_upload_files", "created_by", "created_at")
-    list_filter = ("folder_kind", "can_upload_files", "created_at")
-    search_fields = ("name", "created_by__username")
-    ordering = ("parent", "sequence_no", "name", "created_at")
-    list_editable = ("sequence_no", "folder_kind", "can_upload_files")
-    readonly_fields = ("created_at",)
+    list_display = (
+        "id",
+        "name",
+        "org_id",
+        "project_id",
+        "project_category",
+        "sequence_no",
+        "greenfield_sequence_no",
+        "brownfield_sequence_no",
+        "greenfield_effective_sequence",
+        "brownfield_effective_sequence",
+        "folder_kind",
+        "parent",
+        "can_upload_files",
+        "created_by",
+        "created_at",
+    )
+
+    list_filter = (
+        "project_category",
+        "folder_kind",
+        "can_upload_files",
+        "org_id",
+        "project_id",
+        "created_at",
+    )
+
+    search_fields = (
+        "name",
+        "org_id",
+        "project_id",
+        "created_by__username",
+        "parent__name",
+    )
+
+    ordering = (
+        "parent",
+        "project_category",
+        "greenfield_sequence_no",
+        "brownfield_sequence_no",
+        "sequence_no",
+        "name",
+        "created_at",
+    )
+
+    list_editable = (
+        "project_category",
+        "sequence_no",
+        "greenfield_sequence_no",
+        "brownfield_sequence_no",
+        "folder_kind",
+        "can_upload_files",
+    )
+
+    readonly_fields = (
+        "id",
+        "created_by",
+        "created_at",
+        "greenfield_effective_sequence",
+        "brownfield_effective_sequence",
+    )
+
+    fieldsets = (
+        (
+            "Basic Info",
+            {
+                "fields": (
+                    "id",
+                    "name",
+                    "parent",
+                    "org_id",
+                    "project_id",
+                    "project_category",
+                )
+            },
+        ),
+        (
+            "Sequencing",
+            {
+                "fields": (
+                    "sequence_no",
+                    "greenfield_sequence_no",
+                    "brownfield_sequence_no",
+                    "greenfield_effective_sequence",
+                    "brownfield_effective_sequence",
+                ),
+                "description": (
+                    "sequence_no is legacy/default order. "
+                    "Greenfield and Brownfield sequence numbers control category-specific folder order."
+                ),
+            },
+        ),
+        (
+            "Behavior",
+            {
+                "fields": (
+                    "folder_kind",
+                    "can_upload_files",
+                )
+            },
+        ),
+        (
+            "Audit",
+            {
+                "classes": ("collapse",),
+                "fields": (
+                    "created_by",
+                    "created_at",
+                ),
+            },
+        ),
+    )
 
     def get_queryset(self, request):
         return super().get_queryset(request).select_related("parent", "created_by")
+
+    @admin.display(description="Greenfield Effective")
+    def greenfield_effective_sequence(self, obj):
+        return (
+            obj.greenfield_sequence_no
+            if obj.greenfield_sequence_no is not None
+            else obj.sequence_no
+        )
+
+    @admin.display(description="Brownfield Effective")
+    def brownfield_effective_sequence(self, obj):
+        return (
+            obj.brownfield_sequence_no
+            if obj.brownfield_sequence_no is not None
+            else obj.sequence_no
+        )
+
+    def save_model(self, request, obj, form, change):
+        if not change and getattr(obj, "created_by_id", None) is None:
+            obj.created_by = request.user
+
+        # Keep backward compatibility:
+        # if category-specific sequence is empty, fallback from sequence_no.
+        if obj.project_category == Folder.ProjectCategory.GREENFIELD:
+            if obj.greenfield_sequence_no is None:
+                obj.greenfield_sequence_no = obj.sequence_no
+            obj.brownfield_sequence_no = None
+
+        elif obj.project_category == Folder.ProjectCategory.BROWNFIELD:
+            if obj.brownfield_sequence_no is None:
+                obj.brownfield_sequence_no = obj.sequence_no
+            obj.greenfield_sequence_no = None
+
+        elif obj.project_category == Folder.ProjectCategory.BOTH:
+            if obj.greenfield_sequence_no is None:
+                obj.greenfield_sequence_no = obj.sequence_no
+            if obj.brownfield_sequence_no is None:
+                obj.brownfield_sequence_no = obj.sequence_no
+
+        super().save_model(request, obj, form, change)
 
 
 @admin.register(MinimumManpowerTemplate)
@@ -64,7 +210,10 @@ class MinimumManpowerTemplateAdmin(admin.ModelAdmin):
     readonly_fields = ("created_at", "updated_at", "created_by", "updated_by")
 
     fieldsets = (
-        ("Scope & ownership", {"fields": ("scope", "org_id", "is_global", "is_active")}),
+        (
+            "Scope & ownership",
+            {"fields": ("scope", "org_id", "is_global", "is_active")},
+        ),
         (
             "Row data",
             {
@@ -79,7 +228,13 @@ class MinimumManpowerTemplateAdmin(admin.ModelAdmin):
                 )
             },
         ),
-        ("Audit", {"classes": ("collapse",), "fields": ("created_by", "updated_by", "created_at", "updated_at")}),
+        (
+            "Audit",
+            {
+                "classes": ("collapse",),
+                "fields": ("created_by", "updated_by", "created_at", "updated_at"),
+            },
+        ),
     )
 
     def save_model(self, request, obj, form, change):
@@ -139,7 +294,10 @@ class QCAssetTemplateAdmin(admin.ModelAdmin):
     readonly_fields = ("created_at", "updated_at", "created_by", "updated_by")
 
     fieldsets = (
-        ("Scope & ownership", {"fields": ("scope", "org_id", "is_global", "is_active")}),
+        (
+            "Scope & ownership",
+            {"fields": ("scope", "org_id", "is_global", "is_active")},
+        ),
         (
             "Row data",
             {
@@ -153,7 +311,13 @@ class QCAssetTemplateAdmin(admin.ModelAdmin):
                 )
             },
         ),
-        ("Audit", {"classes": ("collapse",), "fields": ("created_by", "updated_by", "created_at", "updated_at")}),
+        (
+            "Audit",
+            {
+                "classes": ("collapse",),
+                "fields": ("created_by", "updated_by", "created_at", "updated_at"),
+            },
+        ),
     )
 
     def save_model(self, request, obj, form, change):
@@ -227,7 +391,14 @@ class BoxFileRegisterRowAdmin(admin.ModelAdmin):
 
 @admin.register(BoxFileRowAttachment)
 class BoxFileRowAttachmentAdmin(admin.ModelAdmin):
-    list_display = ("id", "original_filename", "row", "size", "created_by", "created_at")
+    list_display = (
+        "id",
+        "original_filename",
+        "row",
+        "size",
+        "created_by",
+        "created_at",
+    )
     search_fields = ("original_filename",)
     readonly_fields = ("id", "size", "created_at")
 

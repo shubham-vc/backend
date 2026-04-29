@@ -44,6 +44,13 @@ class BoxFileRegisterRow(models.Model):
         related_name="box_file_register_rows",
         help_text="Must be a folder with folder_kind=box_file_register.",
     )
+    org_id = models.CharField(
+        max_length=64,
+        db_index=True,
+        blank=True,
+        default="",
+        help_text="Organization ID from organization service.",
+    )
     project_id = models.CharField(
         max_length=64,
         db_index=True,
@@ -68,7 +75,10 @@ class BoxFileRegisterRow(models.Model):
     class Meta:
         ordering = ["register_type", "sort_order", "created_at", "id"]
         indexes = [
-            models.Index(fields=["folder", "project_id", "register_type", "sort_order"]),
+            models.Index(fields=["org_id", "project_id"]),
+            models.Index(
+                fields=["folder", "org_id", "project_id", "register_type", "sort_order"]
+            ),
             models.Index(fields=["created_by", "folder", "project_id"]),
         ]
 

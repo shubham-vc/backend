@@ -39,6 +39,8 @@ class MinutesOfMeeting(models.Model):
         related_name="minutes_of_meeting_records",
         help_text="DMS folder this MOM belongs to (e.g. Construction Programs).",
     )
+    org_id = models.CharField(max_length=64, db_index=True, blank=True, default="")
+    project_id = models.CharField(max_length=64, db_index=True, blank=True, default="")
     meeting_type = models.CharField(
         max_length=64,
         choices=MeetingType.choices,
@@ -69,6 +71,8 @@ class MinutesOfMeeting(models.Model):
         verbose_name = "Minutes of meeting"
         verbose_name_plural = "Minutes of meeting"
         indexes = [
+            models.Index(fields=["org_id", "project_id"]),
+            models.Index(fields=["org_id", "project_id", "folder"]),
             models.Index(fields=["folder", "-meeting_on"]),
             models.Index(fields=["created_by", "folder"]),
         ]

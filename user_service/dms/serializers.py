@@ -1,4 +1,5 @@
-from django.db.models import Sum, Q
+from django.db.models import Sum, Q, Value, IntegerField
+from django.db.models.functions import Coalesce
 from rest_framework import serializers
 
 from .manpower_models import (
@@ -21,6 +22,20 @@ def _folder_owner_display(obj):
     if not user:
         return ""
     return getattr(user, "username", "") or ""
+
+
+def _get_request_scope(context):
+    request = context.get("request") if context else None
+    if not request:
+        return "", "", ""
+
+    org_id = (request.query_params.get("org_id") or "").strip()
+    project_id = (request.query_params.get("project_id") or "").strip()
+    project_category = (
+        (request.query_params.get("project_category") or "").strip().lower()
+    )
+
+    return org_id, project_id, project_category
 
 
 def _folder_tree_total_size(folder):
@@ -52,6 +67,7 @@ def _folder_tree_total_size(folder):
 class FolderCreateSerializer(serializers.ModelSerializer):
     created_by = serializers.SerializerMethodField()
     size = serializers.SerializerMethodField()
+    effective_sequence_no = serializers.SerializerMethodField()
 
     class Meta:
         model = Folder
@@ -63,19 +79,195 @@ class FolderCreateSerializer(serializers.ModelSerializer):
             "name",
             "parent",
             "sequence_no",
+            "greenfield_sequence_no",
+            "brownfield_sequence_no",
+            "effective_sequence_no",
             "folder_kind",
             "can_upload_files",
             "created_by",
             "size",
             "created_at",
         ]
-        read_only_fields = ["id", "created_at"]
+        read_only_fields = [
+            "id",
+            "created_by",
+            "size",
+            "created_at",
+            "effective_sequence_no",
+        ]
 
     def get_created_by(self, obj):
         return _folder_owner_display(obj)
 
     def get_size(self, obj):
         return _folder_tree_total_size(obj)
+
+    def get_effective_sequence_no(self, obj):
+        request = self.context.get("request")
+        project_category = ""
+
+        if request:
+            project_category = (
+                (request.query_params.get("project_category") or "").strip().lower()
+            )
+
+        if project_category == "greenfield":
+            return (
+                obj.greenfield_sequence_no
+                if obj.greenfield_sequence_no is not None
+                else obj.sequence_no
+            )
+
+        if project_category == "brownfield":
+            return (
+                obj.brownfield_sequence_no
+                if obj.brownfield_sequence_no is not None
+                else obj.sequence_no
+            )
+
+        return obj.sequence_no
+
+    def validate(self, attrs):
+        instance = getattr(self, "instance", None)
+
+        org_id = str(attrs.get("org_id", getattr(instance, "org_id", "")) or "").strip()
+
+        project_id = str(
+            attrs.get("project_id", getattr(instance, "project_id", "")) or ""
+        ).strip()
+
+        parent = attrs.get("parent", getattr(instance, "parent", None))
+
+        project_category = (
+            str(
+                attrs.get(
+                    "project_category",
+                    getattr(instance, "project_category", Folder.ProjectCategory.BOTH),
+                )
+                or Folder.ProjectCategory.BOTH
+            )
+            .strip()
+            .lower()
+        )
+
+        legacy_seq = attrs.get(
+            "sequence_no",
+            getattr(instance, "sequence_no", 0),
+        )
+
+        green_seq = attrs.get(
+            "greenfield_sequence_no",
+            getattr(instance, "greenfield_sequence_no", None),
+        )
+
+        brown_seq = attrs.get(
+            "brownfield_sequence_no",
+            getattr(instance, "brownfield_sequence_no", None),
+        )
+
+        if not org_id:
+            raise serializers.ValidationError({"org_id": "Organization is required."})
+
+        # Backward compatibility:
+        # if frontend still sends only sequence_no, copy it into active category field.
+        if project_category == Folder.ProjectCategory.GREENFIELD:
+            if green_seq is None:
+                green_seq = legacy_seq
+            brown_seq = None
+
+        elif project_category == Folder.ProjectCategory.BROWNFIELD:
+            if brown_seq is None:
+                brown_seq = legacy_seq
+            green_seq = None
+
+        elif project_category == Folder.ProjectCategory.BOTH:
+            if green_seq is None:
+                green_seq = legacy_seq
+            if brown_seq is None:
+                brown_seq = legacy_seq
+
+        attrs["greenfield_sequence_no"] = green_seq
+        attrs["brownfield_sequence_no"] = brown_seq
+
+        def base_queryset():
+            qs = Folder.objects.filter(
+                org_id=org_id,
+                parent=parent,
+            )
+
+            if project_id:
+                qs = qs.filter(
+                    Q(project_id="")
+                    | Q(project_id__isnull=True)
+                    | Q(project_id=project_id)
+                )
+            else:
+                qs = qs.filter(Q(project_id="") | Q(project_id__isnull=True))
+
+            if instance:
+                qs = qs.exclude(pk=instance.pk)
+
+            return qs
+
+        if (
+            project_category
+            in (
+                Folder.ProjectCategory.GREENFIELD,
+                Folder.ProjectCategory.BOTH,
+            )
+            and green_seq is not None
+        ):
+            exists = (
+                base_queryset()
+                .filter(
+                    project_category__in=[
+                        Folder.ProjectCategory.GREENFIELD,
+                        Folder.ProjectCategory.BOTH,
+                    ],
+                    greenfield_sequence_no=green_seq,
+                )
+                .exists()
+            )
+
+            if exists:
+                raise serializers.ValidationError(
+                    {
+                        "greenfield_sequence_no": (
+                            "This Greenfield sequence number is already used by another visible folder."
+                        )
+                    }
+                )
+
+        if (
+            project_category
+            in (
+                Folder.ProjectCategory.BROWNFIELD,
+                Folder.ProjectCategory.BOTH,
+            )
+            and brown_seq is not None
+        ):
+            exists = (
+                base_queryset()
+                .filter(
+                    project_category__in=[
+                        Folder.ProjectCategory.BROWNFIELD,
+                        Folder.ProjectCategory.BOTH,
+                    ],
+                    brownfield_sequence_no=brown_seq,
+                )
+                .exists()
+            )
+
+            if exists:
+                raise serializers.ValidationError(
+                    {
+                        "brownfield_sequence_no": (
+                            "This Brownfield sequence number is already used by another visible folder."
+                        )
+                    }
+                )
+
+        return attrs
 
 
 class FolderNestedSerializer(serializers.ModelSerializer):
@@ -84,6 +276,7 @@ class FolderNestedSerializer(serializers.ModelSerializer):
     files = serializers.SerializerMethodField()
     created_by = serializers.SerializerMethodField()
     size = serializers.SerializerMethodField()
+    effective_sequence_no = serializers.SerializerMethodField()
 
     class Meta:
         model = Folder
@@ -95,6 +288,9 @@ class FolderNestedSerializer(serializers.ModelSerializer):
             "name",
             "parent",
             "sequence_no",
+            "greenfield_sequence_no",
+            "brownfield_sequence_no",
+            "effective_sequence_no",
             "folder_kind",
             "can_upload_files",
             "created_by",
@@ -105,7 +301,7 @@ class FolderNestedSerializer(serializers.ModelSerializer):
             "files",
         ]
 
-    def get_children(self, obj):
+    def get_effective_sequence_no(self, obj):
         request = self.context.get("request")
         project_category = ""
 
@@ -114,10 +310,33 @@ class FolderNestedSerializer(serializers.ModelSerializer):
                 (request.query_params.get("project_category") or "").strip().lower()
             )
 
-        qs = obj.children.filter(
-            org_id=obj.org_id,
-            project_id=obj.project_id,
-        ).order_by("sequence_no", "name")
+        if project_category == "greenfield":
+            return (
+                obj.greenfield_sequence_no
+                if obj.greenfield_sequence_no is not None
+                else obj.sequence_no
+            )
+
+        if project_category == "brownfield":
+            return (
+                obj.brownfield_sequence_no
+                if obj.brownfield_sequence_no is not None
+                else obj.sequence_no
+            )
+
+        return obj.sequence_no
+
+    def get_children(self, obj):
+        org_id, project_id, project_category = _get_request_scope(self.context)
+
+        qs = obj.children.filter(org_id=obj.org_id)
+
+        if project_id:
+            qs = qs.filter(
+                Q(project_id="") | Q(project_id__isnull=True) | Q(project_id=project_id)
+            )
+        else:
+            qs = qs.filter(Q(project_id="") | Q(project_id__isnull=True))
 
         if project_category in ("greenfield", "brownfield"):
             qs = qs.filter(
@@ -125,14 +344,59 @@ class FolderNestedSerializer(serializers.ModelSerializer):
                 | Q(project_category=Folder.ProjectCategory.BOTH)
             )
 
+        if project_category == "greenfield":
+            qs = qs.annotate(
+                effective_sequence_no_db=Coalesce(
+                    "greenfield_sequence_no",
+                    "sequence_no",
+                    Value(0),
+                    output_field=IntegerField(),
+                )
+            )
+        elif project_category == "brownfield":
+            qs = qs.annotate(
+                effective_sequence_no_db=Coalesce(
+                    "brownfield_sequence_no",
+                    "sequence_no",
+                    Value(0),
+                    output_field=IntegerField(),
+                )
+            )
+        else:
+            qs = qs.annotate(
+                effective_sequence_no_db=Coalesce(
+                    "sequence_no",
+                    Value(0),
+                    output_field=IntegerField(),
+                )
+            )
+
+        qs = qs.order_by("effective_sequence_no_db", "name")
+
         return FolderNestedSerializer(qs, many=True, context=self.context).data
 
     def get_documents(self, obj):
-        docs = obj.documents.filter(created_by=obj.created_by).order_by("-created_at")
+        org_id, project_id, _project_category = _get_request_scope(self.context)
+
+        docs = obj.documents.all().order_by("-created_at")
+
+        if org_id and project_id:
+            docs = docs.filter(org_id=org_id, project_id=project_id)
+        else:
+            docs = docs.filter(created_by=obj.created_by)
+
         return DocumentSerializer(docs, many=True, context=self.context).data
 
     def get_files(self, obj):
-        files = obj.files.filter(created_by=obj.created_by).order_by("-uploaded_at")
+        org_id, project_id, _project_category = _get_request_scope(self.context)
+
+        files = obj.files.all().order_by("uploaded_at", "id")
+
+        if org_id and project_id:
+            files = files.filter(org_id=org_id, project_id=project_id)
+        else:
+            files = files.filter(created_by=obj.created_by)
+
         return DocumentFileSerializer(files, many=True, context=self.context).data
 
     def get_created_by(self, obj):
@@ -147,6 +411,8 @@ class DocumentSerializer(serializers.ModelSerializer):
         model = Document
         fields = [
             "id",
+            "org_id",
+            "project_id",
             "name",
             "ref_no",
             "project_name",
@@ -159,13 +425,45 @@ class DocumentSerializer(serializers.ModelSerializer):
 class DocumentFileUploadSerializer(serializers.ModelSerializer):
     class Meta:
         model = DocumentFile
-        fields = ["id", "name", "file", "folder", "size", "uploaded_at"]
+        fields = [
+            "id",
+            "org_id",
+            "project_id",
+            "name",
+            "file",
+            "folder",
+            "size",
+            "uploaded_at",
+        ]
         read_only_fields = ["id", "size", "uploaded_at"]
 
     def validate(self, attrs):
         file_obj = attrs.get("file")
         if file_obj and file_obj.size > 10 * 1024 * 1024:
             raise serializers.ValidationError({"file": "File size must be <= 10MB."})
+
+        org_id = str(attrs.get("org_id") or "").strip()
+        project_id = str(attrs.get("project_id") or "").strip()
+        folder = attrs.get("folder")
+
+        if not org_id:
+            raise serializers.ValidationError({"org_id": "org_id is required."})
+
+        if not project_id:
+            raise serializers.ValidationError({"project_id": "project_id is required."})
+
+        if folder:
+            if str(folder.org_id) != org_id:
+                raise serializers.ValidationError(
+                    {"folder": "Folder does not belong to this organization."}
+                )
+
+            folder_project_id = str(folder.project_id or "").strip()
+            if folder_project_id and folder_project_id != project_id:
+                raise serializers.ValidationError(
+                    {"folder": "Folder does not belong to this project."}
+                )
+
         return attrs
 
     def create(self, validated_data):
@@ -181,6 +479,8 @@ class DocumentFileSerializer(serializers.ModelSerializer):
         model = DocumentFile
         fields = [
             "id",
+            "org_id",
+            "project_id",
             "name",
             "file",
             "file_url",
@@ -202,7 +502,15 @@ class DraftSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Draft
-        fields = ["id", "form_data", "folder", "created_at", "is_expired"]
+        fields = [
+            "id",
+            "org_id",
+            "project_id",
+            "form_data",
+            "folder",
+            "created_at",
+            "is_expired",
+        ]
         read_only_fields = ["id", "created_at", "is_expired"]
 
     def get_is_expired(self, obj):

@@ -55,7 +55,7 @@ class Folder(BaseModel):
         db_index=True,
         blank=True,
         default="",
-        help_text="Project UUID/string from project service.",
+        help_text="Blank means organization-level reusable folder. Filled only for project-specific custom folder.",
     )
 
     project_category = models.CharField(
@@ -67,7 +67,26 @@ class Folder(BaseModel):
     )
 
     name = models.CharField(max_length=255)
-    sequence_no = models.PositiveIntegerField(default=0, db_index=True)
+    sequence_no = models.PositiveIntegerField(
+        default=0,
+        db_index=True,
+        help_text="Legacy/default sequence. Use category-specific sequence fields for display ordering.",
+    )
+
+    greenfield_sequence_no = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        db_index=True,
+        help_text="Folder order when selected project is Greenfield.",
+    )
+
+    brownfield_sequence_no = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        db_index=True,
+        help_text="Folder order when selected project is Brownfield.",
+    )
+    
     folder_kind = models.CharField(
         max_length=48,
         choices=FolderKind.choices,
@@ -84,20 +103,14 @@ class Folder(BaseModel):
         db_index=True,
     )
 
-    # class Meta:
-    #     indexes = [
-    #         models.Index(fields=["parent"]),
-    #         models.Index(fields=["created_by", "parent"]),
-    #         models.Index(fields=["parent", "sequence_no", "name"]),
-    #         models.Index(fields=["created_by", "parent", "sequence_no", "name"]),
-    #     ]
-    #     ordering = ["sequence_no", "name"]
-    
+
     class Meta:
         indexes = [
             models.Index(fields=["org_id", "project_id"]),
             models.Index(fields=["org_id", "project_id", "parent"]),
             models.Index(fields=["org_id", "project_id", "project_category"]),
+            models.Index(fields=["org_id", "project_id", "project_category", "greenfield_sequence_no"]),
+            models.Index(fields=["org_id", "project_id", "project_category", "brownfield_sequence_no"]),
             models.Index(fields=["parent", "sequence_no", "name"]),
         ]
         ordering = ["sequence_no", "name"]
@@ -108,6 +121,8 @@ class Folder(BaseModel):
 
 class Document(BaseModel):
     name = models.CharField(max_length=255)  # REQUIRED
+    org_id = models.CharField(max_length=64, db_index=True, blank=True, default="")
+    project_id = models.CharField(max_length=64, db_index=True, blank=True, default="")
     ref_no = models.CharField(max_length=255, unique=True)
     project_name = models.CharField(max_length=255, blank=True, default="")
     folder = models.ForeignKey(
@@ -121,6 +136,8 @@ class Document(BaseModel):
 
     class Meta:
         indexes = [
+            models.Index(fields=["org_id", "project_id"]),
+            models.Index(fields=["org_id", "project_id", "folder"]),
             models.Index(fields=["folder"]),
             models.Index(fields=["created_by", "folder"]),
         ]
@@ -132,6 +149,8 @@ class Document(BaseModel):
 
 class DocumentFile(BaseModel):
     name = models.CharField(max_length=255)
+    org_id = models.CharField(max_length=64, db_index=True, blank=True, default="")
+    project_id = models.CharField(max_length=64, db_index=True, blank=True, default="")
     file = models.FileField(
         upload_to="documents/%Y/%m/%d/",
         validators=[validate_file_size_10mb],
@@ -149,10 +168,12 @@ class DocumentFile(BaseModel):
 
     class Meta:
         indexes = [
+            models.Index(fields=["org_id", "project_id"]),
+            models.Index(fields=["org_id", "project_id", "folder"]),
             models.Index(fields=["folder"]),
             models.Index(fields=["created_by", "folder"]),
         ]
-        ordering = ["-uploaded_at"]
+        ordering = ["uploaded_at", "id"]
 
     def save(self, *args, **kwargs):
         if self.file and not self.size:
@@ -164,6 +185,8 @@ class DocumentFile(BaseModel):
 
 
 class Draft(BaseModel):
+    org_id = models.CharField(max_length=64, db_index=True, blank=True, default="")
+    project_id = models.CharField(max_length=64, db_index=True, blank=True, default="")
     form_data = models.JSONField()
     folder = models.ForeignKey(
         Folder,
@@ -175,9 +198,11 @@ class Draft(BaseModel):
 
     class Meta:
         indexes = [
+            models.Index(fields=["org_id", "project_id"]),
             models.Index(fields=["created_at"]),
             models.Index(fields=["created_by", "created_at"]),
         ]
+
         ordering = ["-created_at"]
 
     def is_expired(self):
