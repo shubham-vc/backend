@@ -19,6 +19,9 @@ from .views import (
     MinutesOfMeetingViewSet,
     BoxFileRegisterView,
     BoxFileRegisterRowViewSet,
+    FileUploadView,
+    FileDetailView,
+    FileOpenView,
 )
 
 router = DefaultRouter()
@@ -48,14 +51,18 @@ router.register(
 
 urlpatterns = [
     path("", include(router.urls)),
-    path("resource-register/", ResourceRegisterView.as_view(), name="dms-resource-register"),
+    path(
+        "resource-register/",
+        ResourceRegisterView.as_view(),
+        name="dms-resource-register",
+    ),
     path(
         "resource-register/minimum-manpower/",
         MinimumManpowerRegisterView.as_view(),
         name="dms-resource-register-minimum-manpower",
     ),
     path(
-        "resource-register/qc-assets/", 
+        "resource-register/qc-assets/",
         QCAssetsRegisterView.as_view(),
         name="dms-resource-register-qc-assets",
     ),
@@ -75,5 +82,6 @@ urlpatterns = [
         name="dms-box-file-register",
     ),
     path("files/upload/", FileUploadView.as_view(), name="dms-file-upload"),
+    path("files/<uuid:pk>/open/", FileOpenView.as_view(), name="dms-file-open"),
     path("files/<uuid:pk>/", FileDetailView.as_view(), name="dms-file-detail"),
 ]

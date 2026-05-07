@@ -421,8 +421,72 @@ class DocumentSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ["id", "created_at"]
 
+#   SERIALIZER WHEN IMPLEMENTING DRIVE (GOOGLE SHEET) API
+
+# class DocumentFileUploadSerializer(serializers.ModelSerializer):
+#     class Meta:
+#         model = DocumentFile
+#         fields = [
+#             "id",
+#             "org_id",
+#             "project_id",
+#             "name",
+#             "file",
+#             "file_url",
+#             "folder",
+#             "size",
+#             "extension",
+#             "mime_type",
+#             "conversion_status",
+#             "conversion_error",
+#             "google_drive_file_id",
+#             "google_sheet_url",
+#             "google_mime_type",
+#             "conversion_started_at",
+#             "converted_at",
+#             "conversion_attempts",
+#             "uploaded_at",
+#         ]
+#         read_only_fields = ["id", "size", "uploaded_at"]
+
+#     def validate(self, attrs):
+#         file_obj = attrs.get("file")
+#         if file_obj and file_obj.size > 10 * 1024 * 1024:
+#             raise serializers.ValidationError({"file": "File size must be <= 10MB."})
+
+#         org_id = str(attrs.get("org_id") or "").strip()
+#         project_id = str(attrs.get("project_id") or "").strip()
+#         folder = attrs.get("folder")
+
+#         if not org_id:
+#             raise serializers.ValidationError({"org_id": "org_id is required."})
+
+#         if not project_id:
+#             raise serializers.ValidationError({"project_id": "project_id is required."})
+
+#         if folder:
+#             if str(folder.org_id) != org_id:
+#                 raise serializers.ValidationError(
+#                     {"folder": "Folder does not belong to this organization."}
+#                 )
+
+#             folder_project_id = str(folder.project_id or "").strip()
+#             if folder_project_id and folder_project_id != project_id:
+#                 raise serializers.ValidationError(
+#                     {"folder": "Folder does not belong to this project."}
+#                 )
+
+#         return attrs
+
+#     def create(self, validated_data):
+#         file_obj = validated_data["file"]
+#         validated_data["size"] = file_obj.size
+#         return super().create(validated_data)
+
 
 class DocumentFileUploadSerializer(serializers.ModelSerializer):
+    file_url = serializers.SerializerMethodField()
+
     class Meta:
         model = DocumentFile
         fields = [
@@ -431,14 +495,50 @@ class DocumentFileUploadSerializer(serializers.ModelSerializer):
             "project_id",
             "name",
             "file",
+            "file_url",
             "folder",
             "size",
+            "extension",
+            "mime_type",
+            "conversion_status",
+            "conversion_error",
+            "google_drive_file_id",
+            "google_sheet_url",
+            "google_mime_type",
+            "conversion_started_at",
+            "converted_at",
+            "conversion_attempts",
             "uploaded_at",
         ]
-        read_only_fields = ["id", "size", "uploaded_at"]
+
+        read_only_fields = [
+            "id",
+            "file_url",
+            "size",
+            "extension",
+            "mime_type",
+            "conversion_status",
+            "conversion_error",
+            "google_drive_file_id",
+            "google_sheet_url",
+            "google_mime_type",
+            "conversion_started_at",
+            "converted_at",
+            "conversion_attempts",
+            "uploaded_at",
+        ]
+
+    def get_file_url(self, obj):
+        request = self.context.get("request")
+        if not obj.file:
+            return None
+
+        url = obj.file.url
+        return request.build_absolute_uri(url) if request else url
 
     def validate(self, attrs):
         file_obj = attrs.get("file")
+
         if file_obj and file_obj.size > 10 * 1024 * 1024:
             raise serializers.ValidationError({"file": "File size must be <= 10MB."})
 
@@ -459,6 +559,9 @@ class DocumentFileUploadSerializer(serializers.ModelSerializer):
                 )
 
             folder_project_id = str(folder.project_id or "").strip()
+
+            # Folder structure org-scoped hai, isliye folder.project_id blank allowed hai.
+            # Agar folder project-specific hai, tab selected project_id match hona chahiye.
             if folder_project_id and folder_project_id != project_id:
                 raise serializers.ValidationError(
                     {"folder": "Folder does not belong to this project."}
@@ -470,6 +573,32 @@ class DocumentFileUploadSerializer(serializers.ModelSerializer):
         file_obj = validated_data["file"]
         validated_data["size"] = file_obj.size
         return super().create(validated_data)
+
+
+#   SERIALIZER WHEN IMPLEMENTING DRIVE (GOOGLE SHEET) API
+# class DocumentFileSerializer(serializers.ModelSerializer):
+#     file_url = serializers.SerializerMethodField()
+
+#     class Meta:
+#         model = DocumentFile
+#         fields = [
+#             "id",
+#             "org_id",
+#             "project_id",
+#             "name",
+#             "file",
+#             "file_url",
+#             "folder",
+#             "size",
+#             "uploaded_at",
+#         ]
+
+#     def get_file_url(self, obj):
+#         request = self.context.get("request")
+#         if not obj.file:
+#             return None
+#         url = obj.file.url
+#         return request.build_absolute_uri(url) if request else url
 
 
 class DocumentFileSerializer(serializers.ModelSerializer):
@@ -486,6 +615,16 @@ class DocumentFileSerializer(serializers.ModelSerializer):
             "file_url",
             "folder",
             "size",
+            "extension",
+            "mime_type",
+            "conversion_status",
+            "conversion_error",
+            "google_drive_file_id",
+            "google_sheet_url",
+            "google_mime_type",
+            "conversion_started_at",
+            "converted_at",
+            "conversion_attempts",
             "uploaded_at",
         ]
 
@@ -493,6 +632,7 @@ class DocumentFileSerializer(serializers.ModelSerializer):
         request = self.context.get("request")
         if not obj.file:
             return None
+
         url = obj.file.url
         return request.build_absolute_uri(url) if request else url
 

@@ -52,7 +52,7 @@ ALLOWED_HOSTS = [
     "192.168.78.214",
     "192.168.78.48",
     "192.168.1.30",
-    "192.168.29.34", #Rugved
+    "192.168.29.34",  # Rugved
 ]
 
 
@@ -134,6 +134,41 @@ VENDOR_INVITE_SEND_EMAIL = env.bool(
     default=not DEBUG,
 )
 
+# Google Drive / Sheets conversion for DMS Excel uploads
+GOOGLE_SERVICE_ACCOUNT_FILE = env(
+    "GOOGLE_SERVICE_ACCOUNT_FILE",
+    default="",
+)
+
+GOOGLE_DRIVE_PARENT_FOLDER_ID = env(
+    "GOOGLE_DRIVE_PARENT_FOLDER_ID",
+    default="",
+)
+
+GOOGLE_WORKSPACE_DOMAIN = env(
+    "GOOGLE_WORKSPACE_DOMAIN",
+    default="",
+)
+
+GOOGLE_DRIVE_SHARE_ROLE = env(
+    "GOOGLE_DRIVE_SHARE_ROLE",
+    default="writer",
+)
+
+# Local/dev: sync is okay for testing.
+# Production: set this False and use Celery/worker.
+DMS_SPREADSHEET_CONVERSION_SYNC = env.bool(
+    "DMS_SPREADSHEET_CONVERSION_SYNC",
+    default=DEBUG,
+)
+
+# Fallback if Celery is not available.
+# Better production approach is Celery, but this keeps logic isolated.
+DMS_SPREADSHEET_CONVERSION_USE_THREAD = env.bool(
+    "DMS_SPREADSHEET_CONVERSION_USE_THREAD",
+    default=not DEBUG,
+)
+
 
 CORS_ALLOWED_ORIGINS = [
     "http://192.168.78.146:3000",
@@ -192,7 +227,7 @@ CORS_ALLOWED_ORIGINS = [
     "http://192.168.29.34:8000",
     "http://192.168.29.34:8001",
     "http://192.168.29.34:8002",
-    "http://192.168.29.34:8003"
+    "http://192.168.29.34:8003",
 ]
 
 CSRF_TRUSTED_ORIGINS = ["https://konstruct.world", "https://www.konstruct.world"]

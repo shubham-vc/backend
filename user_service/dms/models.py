@@ -162,6 +162,73 @@ class DocumentFile(BaseModel):
         db_index=True,  # index requirement
     )
     size = models.BigIntegerField()
+    
+    
+    class ConversionStatus(models.TextChoices):
+        NOT_REQUIRED = "not_required", "Not required"
+        PENDING = "pending", "Pending"
+        PROCESSING = "processing", "Processing"
+        COMPLETED = "completed", "Completed"
+        FAILED = "failed", "Failed"
+
+    extension = models.CharField(
+        max_length=16,
+        blank=True,
+        default="",
+        db_index=True,
+        help_text="Lowercase file extension without dot, e.g. pdf/xlsx/csv.",
+    )
+
+    mime_type = models.CharField(
+        max_length=255,
+        blank=True,
+        default="",
+        help_text="Uploaded file MIME/content type.",
+    )
+
+    google_drive_file_id = models.CharField(
+        max_length=255,
+        blank=True,
+        default="",
+        db_index=True,
+    )
+
+    google_sheet_url = models.URLField(
+        max_length=2048,
+        blank=True,
+        default="",
+    )
+
+    google_mime_type = models.CharField(
+        max_length=255,
+        blank=True,
+        default="",
+    )
+
+    conversion_status = models.CharField(
+        max_length=24,
+        choices=ConversionStatus.choices,
+        default=ConversionStatus.NOT_REQUIRED,
+        db_index=True,
+    )
+
+    conversion_error = models.TextField(
+        blank=True,
+        default="",
+    )
+
+    conversion_started_at = models.DateTimeField(
+        null=True,
+        blank=True,
+    )
+
+    converted_at = models.DateTimeField(
+        null=True,
+        blank=True,
+    )
+
+    conversion_attempts = models.PositiveIntegerField(default=0)
+    
 
     # user asked uploaded_at
     uploaded_at = models.DateTimeField(auto_now_add=True)
@@ -172,6 +239,8 @@ class DocumentFile(BaseModel):
             models.Index(fields=["org_id", "project_id", "folder"]),
             models.Index(fields=["folder"]),
             models.Index(fields=["created_by", "folder"]),
+            models.Index(fields=["conversion_status"]),
+            models.Index(fields=["extension"]),
         ]
         ordering = ["uploaded_at", "id"]
 

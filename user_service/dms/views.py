@@ -2,7 +2,7 @@ import uuid
 from datetime import timedelta
 from typing import Optional
 
-from django.db import DatabaseError, IntegrityError
+from django.db import DatabaseError, IntegrityError, transaction
 from django.db.models import Q, F, Value, IntegerField
 from django.db.models.functions import Coalesce
 from django.http import QueryDict
@@ -16,9 +16,22 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
 
+# from django.db import transaction
+from django.shortcuts import get_object_or_404
+
+# SERVICES
+from .services.spreadsheet_conversion_service import (
+    enqueue_spreadsheet_conversion,
+    is_spreadsheet_document_file,
+    prepare_document_file_conversion_metadata,
+)
+
 from .models import Folder, Document, DocumentFile, Draft
 from .box_file_models import BoxFileRegisterRow, folder_accepts_box_file_register
-from .box_file_services import build_box_file_register_payload, sync_box_file_register_rows
+from .box_file_services import (
+    build_box_file_register_payload,
+    sync_box_file_register_rows,
+)
 from .construction_programs_models import MinutesOfMeeting
 from .manpower_models import MinimumManpowerTemplate
 from .qc_asset_models import QCAssetTemplate
@@ -85,8 +98,8 @@ class FolderViewSet(viewsets.ModelViewSet):
         org_id = (self.request.query_params.get("org_id") or "").strip()
         project_id = (self.request.query_params.get("project_id") or "").strip()
         project_category = (
-            self.request.query_params.get("project_category") or ""
-        ).strip().lower()
+            (self.request.query_params.get("project_category") or "").strip().lower()
+        )
 
         if org_id:
             qs = qs.filter(org_id=org_id)
@@ -95,17 +108,15 @@ class FolderViewSet(viewsets.ModelViewSet):
 
         if project_id:
             qs = qs.filter(
-                Q(project_id="") |
-                Q(project_id__isnull=True) |
-                Q(project_id=project_id)
+                Q(project_id="") | Q(project_id__isnull=True) | Q(project_id=project_id)
             )
         else:
             qs = qs.filter(Q(project_id="") | Q(project_id__isnull=True))
 
         if project_category in ("greenfield", "brownfield"):
             qs = qs.filter(
-                Q(project_category=project_category) |
-                Q(project_category=Folder.ProjectCategory.BOTH)
+                Q(project_category=project_category)
+                | Q(project_category=Folder.ProjectCategory.BOTH)
             )
 
         if project_category == "greenfield":
@@ -136,13 +147,11 @@ class FolderViewSet(viewsets.ModelViewSet):
             )
 
         return qs.order_by("effective_sequence_no", "name")
-    
-    
+
     def get_serializer_class(self):
         if self.action in ["retrieve"]:
             return FolderNestedSerializer
         return FolderCreateSerializer
-
 
     def perform_create(self, serializer):
         org_id = str(serializer.validated_data.get("org_id") or "").strip()
@@ -150,31 +159,32 @@ class FolderViewSet(viewsets.ModelViewSet):
         parent = serializer.validated_data.get("parent")
 
         if not org_id:
-            raise ValidationError({
-                "detail": "org_id is required for DMS folder creation."
-            })
+            raise ValidationError(
+                {"detail": "org_id is required for DMS folder creation."}
+            )
 
         if parent:
             if str(parent.org_id) != org_id:
-                raise ValidationError({
-                    "parent": "Parent folder must belong to the same organization."
-                })
+                raise ValidationError(
+                    {"parent": "Parent folder must belong to the same organization."}
+                )
 
             parent_project_id = str(parent.project_id or "").strip()
 
             # If parent is project-specific, child must stay inside same project.
             if parent_project_id and project_id != parent_project_id:
-                raise ValidationError({
-                    "project_id": "Child folder must use same project_id as project-specific parent."
-                })
+                raise ValidationError(
+                    {
+                        "project_id": "Child folder must use same project_id as project-specific parent."
+                    }
+                )
 
         serializer.save(
             created_by=self.request.user,
             org_id=org_id,
             project_id=project_id,
-        )  
-        
-         
+        )
+
     def perform_update(self, serializer):
         instance = self.get_object()
 
@@ -247,14 +257,35 @@ class DocumentViewSet(
         serializer.save(created_by=self.request.user)
 
 
+def _get_scoped_document_file_queryset(request):
+    qs = DocumentFile.objects.select_related("folder", "created_by")
+
+    org_id = (request.query_params.get("org_id") or "").strip()
+    project_id = (request.query_params.get("project_id") or "").strip()
+
+    if org_id and project_id:
+        qs = qs.filter(org_id=org_id, project_id=project_id)
+    else:
+        qs = qs.filter(created_by=request.user)
+
+    return qs
+
+
+def _build_document_file_url(request, obj):
+    if not obj.file:
+        return ""
+
+    url = obj.file.url
+    return request.build_absolute_uri(url) if request else url
+
+
 class FileUploadView(APIView):
     permission_classes = [IsAuthenticated]
     parser_classes = [MultiPartParser, FormParser]
 
     def post(self, request):
         serializer = DocumentFileUploadSerializer(
-            data=request.data,
-            context={"request": request}
+            data=request.data, context={"request": request}
         )
         serializer.is_valid(raise_exception=True)
 
@@ -277,26 +308,40 @@ class FileUploadView(APIView):
 
         instance = serializer.save(created_by=request.user)
 
+        should_convert = prepare_document_file_conversion_metadata(instance)
+
+        if should_convert:
+            transaction.on_commit(
+                lambda: enqueue_spreadsheet_conversion(str(instance.id))
+            )
+
+        instance.refresh_from_db()
+
         return Response(
             DocumentFileSerializer(instance, context={"request": request}).data,
             status=status.HTTP_201_CREATED,
         )
 
+
 class FileDetailView(APIView):
     permission_classes = [IsAuthenticated]
 
+    # def get_object(self, request, pk):
+    #     qs = DocumentFile.objects.all()
+
+    #     org_id = (request.query_params.get("org_id") or "").strip()
+    #     project_id = (request.query_params.get("project_id") or "").strip()
+
+    #     if org_id and project_id:
+    #         qs = qs.filter(org_id=org_id, project_id=project_id)
+    #     else:
+    #         qs = qs.filter(created_by=request.user)
+
+    #     return qs.get(pk=pk)
+
     def get_object(self, request, pk):
-        qs = DocumentFile.objects.all()
-
-        org_id = (request.query_params.get("org_id") or "").strip()
-        project_id = (request.query_params.get("project_id") or "").strip()
-
-        if org_id and project_id:
-            qs = qs.filter(org_id=org_id, project_id=project_id)
-        else:
-            qs = qs.filter(created_by=request.user)
-
-        return qs.get(pk=pk)
+        qs = _get_scoped_document_file_queryset(request)
+        return get_object_or_404(qs, pk=pk)
 
     def get(self, request, pk):
         obj = self.get_object(request, pk)
@@ -306,6 +351,80 @@ class FileDetailView(APIView):
         obj = self.get_object(request, pk)
         obj.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class FileOpenView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get_object(self, request, pk):
+        qs = _get_scoped_document_file_queryset(request)
+        return get_object_or_404(qs, pk=pk)
+
+    def get(self, request, pk):
+        obj = self.get_object(request, pk)
+        original_url = _build_document_file_url(request, obj)
+
+        # Non Excel/CSV files: open original file directly.
+        if not is_spreadsheet_document_file(obj):
+            return Response(
+                {
+                    "open_type": "file",
+                    "url": original_url,
+                },
+                status=status.HTTP_200_OK,
+            )
+
+        # Converted Excel/CSV: open Google Sheet.
+        if (
+            obj.conversion_status == DocumentFile.ConversionStatus.COMPLETED
+            and obj.google_sheet_url
+        ):
+            return Response(
+                {
+                    "open_type": "google_sheet",
+                    "url": obj.google_sheet_url,
+                    "conversion_status": obj.conversion_status,
+                },
+                status=status.HTTP_200_OK,
+            )
+
+        # Pending / processing: frontend shows toast.
+        if obj.conversion_status in (
+            DocumentFile.ConversionStatus.PENDING,
+            DocumentFile.ConversionStatus.PROCESSING,
+        ):
+            return Response(
+                {
+                    "open_type": "conversion_pending",
+                    "conversion_status": obj.conversion_status,
+                    "message": "Spreadsheet is being prepared.",
+                },
+                status=status.HTTP_202_ACCEPTED,
+            )
+
+        # Failed conversion: frontend can show error + optional fallback.
+        if obj.conversion_status == DocumentFile.ConversionStatus.FAILED:
+            return Response(
+                {
+                    "open_type": "conversion_failed",
+                    "conversion_status": obj.conversion_status,
+                    "message": (
+                        obj.conversion_error or "Spreadsheet conversion failed."
+                    ),
+                    "fallback_url": original_url,
+                },
+                status=status.HTTP_200_OK,
+            )
+
+        # Safety fallback for old Excel records where status was not set.
+        return Response(
+            {
+                "open_type": "conversion_pending",
+                "conversion_status": obj.conversion_status,
+                "message": "Spreadsheet is being prepared.",
+            },
+            status=status.HTTP_202_ACCEPTED,
+        )
 
 
 class DraftViewSet(
@@ -338,7 +457,9 @@ class DraftViewSet(
 class MinimumManpowerTemplateViewSet(viewsets.ModelViewSet):
     serializer_class = MinimumManpowerTemplateSerializer
     permission_classes = [IsAuthenticated]
-    queryset = MinimumManpowerTemplate.objects.all().order_by("display_order", "serial_no", "id")
+    queryset = MinimumManpowerTemplate.objects.all().order_by(
+        "display_order", "serial_no", "id"
+    )
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -346,7 +467,10 @@ class MinimumManpowerTemplateViewSet(viewsets.ModelViewSet):
         if deny:
             return MinimumManpowerTemplate.objects.none()
         if org_id:
-            qs = qs.filter(Q(is_global=True, org_id__isnull=True) | Q(is_global=False, org_id=org_id))
+            qs = qs.filter(
+                Q(is_global=True, org_id__isnull=True)
+                | Q(is_global=False, org_id=org_id)
+            )
         elif not self.request.user.is_superuser:
             qs = qs.filter(is_global=True, org_id__isnull=True)
 
@@ -369,7 +493,9 @@ class MinimumManpowerTemplateViewSet(viewsets.ModelViewSet):
 class QCAssetTemplateViewSet(viewsets.ModelViewSet):
     serializer_class = QCAssetTemplateSerializer
     permission_classes = [IsAuthenticated]
-    queryset = QCAssetTemplate.objects.all().order_by("display_order", "serial_no", "id")
+    queryset = QCAssetTemplate.objects.all().order_by(
+        "display_order", "serial_no", "id"
+    )
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -377,7 +503,10 @@ class QCAssetTemplateViewSet(viewsets.ModelViewSet):
         if deny:
             return QCAssetTemplate.objects.none()
         if org_id:
-            qs = qs.filter(Q(is_global=True, org_id__isnull=True) | Q(is_global=False, org_id=org_id))
+            qs = qs.filter(
+                Q(is_global=True, org_id__isnull=True)
+                | Q(is_global=False, org_id=org_id)
+            )
         elif not self.request.user.is_superuser:
             qs = qs.filter(is_global=True, org_id__isnull=True)
 
@@ -407,9 +536,13 @@ def _resource_register_get_context(request):
         )
     org_id, deny = _resolve_org_filter(request.query_params, request.user)
     if deny:
-        return None, Response({"detail": "Invalid org_id access."}, status=status.HTTP_403_FORBIDDEN)
+        return None, Response(
+            {"detail": "Invalid org_id access."}, status=status.HTTP_403_FORBIDDEN
+        )
     if not org_id:
-        return None, Response({"detail": "org_id is required."}, status=status.HTTP_400_BAD_REQUEST)
+        return None, Response(
+            {"detail": "org_id is required."}, status=status.HTTP_400_BAD_REQUEST
+        )
     return (org_id, project_id, scope), None
 
 
@@ -418,9 +551,13 @@ def _resource_register_check_org_body(org_id_from_body, request):
     q["org_id"] = str(org_id_from_body)
     org_id, deny = _resolve_org_filter(q, request.user)
     if deny or not org_id:
-        return None, Response({"detail": "Invalid org_id access."}, status=status.HTTP_403_FORBIDDEN)
+        return None, Response(
+            {"detail": "Invalid org_id access."}, status=status.HTTP_403_FORBIDDEN
+        )
     if str(org_id) != str(org_id_from_body):
-        return None, Response({"detail": "org_id mismatch."}, status=status.HTTP_403_FORBIDDEN)
+        return None, Response(
+            {"detail": "org_id mismatch."}, status=status.HTTP_403_FORBIDDEN
+        )
     return org_id, None
 
 
@@ -432,7 +569,9 @@ class ResourceRegisterView(APIView):
         if err:
             return err
         org_id, project_id, scope = ctx
-        payload = build_resource_register_payload(org_id=org_id, project_id=project_id, scope=scope)
+        payload = build_resource_register_payload(
+            org_id=org_id, project_id=project_id, scope=scope
+        )
         return Response(payload, status=status.HTTP_200_OK)
 
     def post(self, request):
@@ -584,7 +723,8 @@ class CommunicationMatrixView(APIView):
             rows.append(
                 {
                     "sr_no": idx,
-                    "project_activity": (v.department or "").strip() or "Vendor registration",
+                    "project_activity": (v.department or "").strip()
+                    or "Vendor registration",
                     "to": {
                         "name": v.full_name or "—",
                         "email": v.email or "",
@@ -816,7 +956,9 @@ class BoxFileRegisterView(APIView):
         try:
             folder = Folder.objects.get(pk=folder_id, created_by=request.user)
         except Folder.DoesNotExist:
-            return Response({"detail": "Folder not found."}, status=status.HTTP_404_NOT_FOUND)
+            return Response(
+                {"detail": "Folder not found."}, status=status.HTTP_404_NOT_FOUND
+            )
         if not folder_accepts_box_file_register(folder):
             return Response(
                 {"detail": "Folder is not a Registers & box files folder."},
@@ -831,7 +973,9 @@ class BoxFileRegisterView(APIView):
         return Response(data)
 
     def put(self, request):
-        serializer = BoxFileRegisterPutSerializer(data=request.data, context={"request": request})
+        serializer = BoxFileRegisterPutSerializer(
+            data=request.data, context={"request": request}
+        )
         serializer.is_valid(raise_exception=True)
         v = serializer.validated_data
         folder = v["folder"]
@@ -861,9 +1005,9 @@ class BoxFileRegisterRowViewSet(viewsets.GenericViewSet):
     lookup_field = "pk"
 
     def get_queryset(self):
-        return BoxFileRegisterRow.objects.filter(created_by=self.request.user).select_related(
-            "folder"
-        )
+        return BoxFileRegisterRow.objects.filter(
+            created_by=self.request.user
+        ).select_related("folder")
 
     @action(
         detail=True,
