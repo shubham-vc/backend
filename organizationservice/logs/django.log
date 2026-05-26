@@ -6467,3 +6467,16 @@ TypeError: CompanyDetailsByOrganizationId.get() got an unexpected keyword argume
 [2026-04-22 12:06:03,962] INFO django.utils.autoreload Watching for file changes with StatReloader
 [2026-04-27 20:50:47,565] INFO django.utils.autoreload Watching for file changes with StatReloader
 [2026-05-06 10:32:16,483] INFO django.utils.autoreload Watching for file changes with StatReloader
+[2026-05-09 18:43:46,897] WARNING django.request Unauthorized: /api/organizations/188/
+[2026-05-11 11:25:56,979] WARNING django.request Unauthorized: /api/organizations/188/
+[2026-05-11 11:27:18,645] WARNING django.request Unauthorized: /api/organizations/188/
+[2026-05-12 17:03:26,621] WARNING django.request Unauthorized: /api/organizations/188/
+[2026-05-14 17:16:28,800] WARNING django.request Unauthorized: /api/organizations/188/
+[2026-05-15 10:54:02,512] WARNING django.request Unauthorized: /api/organizations/188/
+[2026-05-15 10:55:05,773] WARNING django.request Unauthorized: /api/organizations/188/
+[2026-05-16 18:33:05,647] WARNING django.request Unauthorized: /api/organizations/188/
+[2026-05-19 16:49:21,473] WARNING django.request Not Found: /api//organizations/
+[2026-05-19 16:49:23,659] WARNING django.request Not Found: /api//organizations/
+[2026-05-19 16:50:25,569] WARNING django.request Not Found: /api//organizations/
+[2026-05-19 16:50:28,050] WARNING django.request Not Found: /api//organizations/
+[2026-05-22 15:50:48,082] INFO django.utils.autoreload Watching for file changes with StatReloader

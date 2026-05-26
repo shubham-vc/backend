@@ -5,18 +5,13 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 
-from .models import UserAccessRole,UserAccess
+from .models import UserAccessRole, UserAccess, User
 from .serializers import UserAccessRoleDetailSerializer
 
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
 from django.db.models import Q
-
-
-
-
-
 
 # views_access_roles.py
 
@@ -68,12 +63,6 @@ class UserStageAccessMultiProjectView(APIView):
         )
 
 
-
-
-
-
-
-
 class MyAccessRolesView(APIView):
     """
     GET /users/my-access-roles/
@@ -86,8 +75,7 @@ class MyAccessRolesView(APIView):
 
     def get(self, request):
         roles_qs = (
-            UserAccessRole.objects
-            .select_related("user_access")
+            UserAccessRole.objects.select_related("user_access")
             .filter(user_access__user=request.user, user_access__active=True)
             .order_by(
                 "user_access__project_id",
@@ -129,14 +117,6 @@ class UserAccessRoleDetailView(APIView):
         return Response(serializer.data)
 
 
-
-
-
-
-
-
-
-
 class InternalUserAccessByRoleAPIView(APIView):
     """
     INTERNAL ONLY
@@ -173,23 +153,120 @@ class InternalUserAccessByRoleAPIView(APIView):
         # Optional flat-wise narrowing:
         # same flat OR project-level (flat_id is null)
         if flat_id:
-            access_qs = access_qs.filter(
-                Q(flat_id=flat_id) | Q(flat_id__isnull=True)
-            )
+            access_qs = access_qs.filter(Q(flat_id=flat_id) | Q(flat_id__isnull=True))
 
         # Join roles table
-        role_qs = (
-            UserAccessRole.objects
-            .filter(user_access__in=access_qs, role__iexact=role)
-            .select_related("user_access")
-        )
+        role_qs = UserAccessRole.objects.filter(
+            user_access__in=access_qs, role__iexact=role
+        ).select_related("user_access")
 
-        user_ids = (
-            role_qs
-            .values_list("user_access__user_id", flat=True)
-            .distinct()
-        )
+        user_ids = role_qs.values_list("user_access__user_id", flat=True).distinct()
 
         data = [{"user_id": uid} for uid in user_ids]
 
         return Response(data, status=status.HTTP_200_OK)
+
+
+class InternalUserSafetyStatusAPIView(APIView):
+    """
+    INTERNAL ONLY
+
+    GET /internal/user-safety-status/?user_id=995
+
+    Used by checklist microservice to check whether current user is a safety officer.
+    """
+
+    permission_classes = [IsInternalService]
+
+    def get(self, request):
+        user_id = request.query_params.get("user_id")
+
+        if not user_id:
+            return Response(
+                {"detail": "user_id is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        user = (
+            User.objects.filter(id=user_id)
+            .only("id", "is_safetyOfficer", "has_access", "org")
+            .first()
+        )
+
+        if not user:
+            return Response(
+                {"detail": "User not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        return Response(
+            {
+                "user_id": user.id,
+                "is_safetyOfficer": bool(user.is_safetyOfficer),
+                "is_safety_officer": bool(user.is_safetyOfficer),
+                "has_access": bool(user.has_access),
+                "org": user.org,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+from django.contrib.auth import get_user_model
+from rest_framework.views import APIView
+from rest_framework.response import Response
+from rest_framework import status, permissions
+
+User = get_user_model()
+
+
+class ContractorNameListAPIView(APIView):
+    """
+    Returns distinct contractor names within an organization and project.
+
+    Used by INTERNAL maker while creating safety checklist.
+    External makers don't need this dropdown.
+    """
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        org_id = request.query_params.get("org_id")
+        project_id = request.query_params.get("project_id")
+
+        if not org_id:
+            return Response(
+                {"detail": "org_id is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if not project_id:
+            return Response(
+                {"detail": "project_id is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        contractor_names = (
+            UserAccess.objects.filter(
+                project_id=project_id,
+                active=True,
+                user__org=org_id,
+                user__user_type__iexact="EXTERNAL",
+                user__has_access=True,
+            )
+            .exclude(user__contractor_name__isnull=True)
+            .exclude(user__contractor_name__exact="")
+            .values_list("user__contractor_name", flat=True)
+            .distinct()
+            .order_by("user__contractor_name")
+        )
+
+        return Response(
+            [
+                {
+                    "id": idx + 1,
+                    "name": name,
+                }
+                for idx, name in enumerate(contractor_names)
+            ],
+            status=status.HTTP_200_OK,
+        )

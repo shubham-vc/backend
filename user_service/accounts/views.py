@@ -696,6 +696,30 @@ class UserAccessViewSet(viewsets.ModelViewSet):
     serializer_class = UserAccessSerializer
     permission_classes = [permissions.IsAuthenticated]
 
+# class UserAccessViewSet(viewsets.ModelViewSet):
+#    serializer_class = UserAccessSerializer
+#    permission_classes = [permissions.IsAuthenticated]
+
+#    def get_queryset(self):
+#        qs = UserAccess.objects.all().prefetch_related("roles")
+
+#        project_id = self.request.query_params.get("project_id")
+#        user_id = self.request.query_params.get("user_id")
+#        active = self.request.query_params.get("active")
+
+#        if project_id:
+#            qs = qs.filter(project_id=project_id)
+
+#        if user_id:
+#            qs = qs.filter(user=user_id)
+
+#        if active is not None:
+#            if str(active).lower() in ("true", "1", "yes"):
+#                qs = qs.filter(active=True)
+#            elif str(active).lower() in ("false", "0", "no"):
+#                qs = qs.filter(active=False)
+
+#        return qs.order_by("-id")
 
 class UserAccessRoleViewSet(viewsets.ModelViewSet):
     queryset = UserAccessRole.objects.all()

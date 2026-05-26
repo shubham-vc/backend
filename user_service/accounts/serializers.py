@@ -572,6 +572,7 @@ class UserSerializer(serializers.ModelSerializer):
         model = User
         fields = [
             'id', 'username', 'first_name', 'last_name', 'email', 'phone_number',
+            'user_type', 'contractor_name','is_safetyOfficer',
             'has_access', 'is_client', 'is_manager','is_project_manager','is_project_head',
             'org', 'company', 'entity', 'password', 'created_by',
             'photo', 'photo_url', 'profile_image','signature','signature_url','signature_width','signature_height',   # <- include both
@@ -582,6 +583,65 @@ class UserSerializer(serializers.ModelSerializer):
             'signature': {'required': False, 'allow_null': True},
         }
         read_only_fields = ('photo_url', 'profile_image','signature_url')
+    
+    
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+
+        user_type = attrs.get("user_type", getattr(self.instance, "user_type", "INTERNAL"))
+        contractor_name = attrs.get("contractor_name", getattr(self.instance, "contractor_name", None))
+        org_id = attrs.get("org", getattr(self.instance, "org", None))
+        raw_safety = attrs.get("is_safetyOfficer", getattr(self.instance, "is_safetyOfficer", False))
+
+        if user_type == "EXTERNAL":
+            if not contractor_name or not str(contractor_name).strip():
+                raise serializers.ValidationError({
+                    "contractor_name": "This field is required when user type is EXTERNAL."
+                })
+        else:
+            # INTERNAL
+            if not org_id:
+                raise serializers.ValidationError({
+                    "org": "Organization is required when user type is INTERNAL."
+                })
+        
+        if isinstance(raw_safety, str):
+            attrs["is_safetyOfficer"] = raw_safety.strip().lower() in ("true", "1", "yes", "y", "on")
+        else:
+            attrs["is_safetyOfficer"] = bool(raw_safety)
+
+        return attrs
+    
+    
+    def _fetch_org_name(self, org_id):
+        if not org_id:
+            return None
+
+        request = self.context.get("request")
+        auth_header = None
+        if request:
+            auth_header = request.META.get("HTTP_AUTHORIZATION")
+
+        try:
+            from accounts.views import ORG_SERVICE_URL
+            import requests
+
+            base = str(ORG_SERVICE_URL).rstrip("/")
+            url = f"{base}/organizations/{org_id}/"
+
+            headers = {}
+            if auth_header:
+                headers["Authorization"] = auth_header
+
+            resp = requests.get(url, headers=headers, timeout=5)
+            if resp.status_code == 200:
+                data = resp.json() or {}
+                return data.get("name") or data.get("org_name")
+        except Exception:
+            return None
+
+        return None
+    
 
     def _abs_photo_url(self, obj):
         """Return absolute URL if request in context; guard when no file."""
@@ -647,11 +707,18 @@ class UserSerializer(serializers.ModelSerializer):
 
         requester = self.context.get("request").user if self.context.get("request") else None
 
-        # NEW: prevent non-superadmin from creating new managers
         if "is_manager" in validated_data:
             if not requester or not getattr(requester, "is_staff", False):
-                # For safety, drop or force to False
                 validated_data["is_manager"] = False
+
+        user_type = validated_data.get("user_type", "INTERNAL")
+
+        if user_type == "INTERNAL":
+            org_id = validated_data.get("org")
+            org_name = self._fetch_org_name(org_id)
+            validated_data["contractor_name"] = org_name or ""
+        else:
+            validated_data["contractor_name"] = (validated_data.get("contractor_name") or "").strip()
 
         user = User(**validated_data)
         if created_by:
@@ -663,10 +730,22 @@ class UserSerializer(serializers.ModelSerializer):
 
     def update(self, instance, validated_data):
         password = validated_data.pop('password', None)
+
+        user_type = validated_data.get("user_type", instance.user_type)
+        org_id = validated_data.get("org", instance.org)
+
+        if user_type == "INTERNAL":
+            org_name = self._fetch_org_name(org_id)
+            validated_data["contractor_name"] = org_name or ""
+        elif "contractor_name" in validated_data:
+            validated_data["contractor_name"] = (validated_data.get("contractor_name") or "").strip()
+
         for attr, value in validated_data.items():
-            setattr(instance, attr, value)  # handles 'photo' replacements too
+            setattr(instance, attr, value)
+
         if password:
             instance.set_password(password)
+
         instance.save()
         return instance
 
@@ -1037,6 +1116,17 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
         token["has_access"] = getattr(user, "has_access", True)
         token["is_client"] = getattr(user, "is_client", False)
         token["is_manager"] = getattr(user, "is_manager", False)
+        
+        # ✅ Safety checker pool flag
+        token["is_safetyOfficer"] = bool(getattr(user, "is_safetyOfficer", False))
+        token["is_safety_officer"] = bool(getattr(user, "is_safetyOfficer", False))
+        
+        token["user_type"] = getattr(user, "user_type", "")
+        token["contractor_name"] = getattr(user, "contractor_name", "")
+
+        # If available in your org model/user relation:
+        token["org_name"] = getattr(getattr(user, "org_obj", None), "name", "") or ""
+        
         token["org"] = getattr(user, "org", None)
         token["company"] = getattr(user, "company", None)
         token["entity"] = getattr(user, "entity", None)
