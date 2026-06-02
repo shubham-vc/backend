@@ -6480,3 +6480,4 @@ TypeError: CompanyDetailsByOrganizationId.get() got an unexpected keyword argume
 [2026-05-19 16:50:25,569] WARNING django.request Not Found: /api//organizations/
 [2026-05-19 16:50:28,050] WARNING django.request Not Found: /api//organizations/
 [2026-05-22 15:50:48,082] INFO django.utils.autoreload Watching for file changes with StatReloader
+[2026-05-27 15:56:01,170] INFO django.utils.autoreload Watching for file changes with StatReloader
