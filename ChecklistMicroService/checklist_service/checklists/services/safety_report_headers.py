@@ -6,6 +6,7 @@ import requests
 from django.conf import settings
 from django.db import transaction
 from rest_framework.exceptions import ValidationError
+from datetime import date, datetime
 
 from ..models import (
     Checklist,
@@ -313,6 +314,8 @@ class SafetyReportHeaderService:
             )
 
         return clean_value
+    
+    
 
     @classmethod
     def clean_maker_values(cls, checklist, incoming, require_all=False):
@@ -390,6 +393,66 @@ class SafetyReportHeaderService:
 
         return f"Project {checklist.project_id}"
 
+
+    @classmethod
+    def _format_date_dd_mm_yyyy(cls, value):
+        """
+        Converts date-like values to DD-MM-YYYY.
+        Keeps empty values empty.
+        """
+        if not value:
+            return ""
+
+        if isinstance(value, datetime):
+            return value.strftime("%d-%m-%Y")
+
+        if isinstance(value, date):
+            return value.strftime("%d-%m-%Y")
+
+        text = str(value).strip()
+
+        if not text:
+            return ""
+
+        # Already DD-MM-YYYY
+        try:
+            datetime.strptime(text, "%d-%m-%Y")
+            return text
+        except ValueError:
+            pass
+
+        # HTML date input / DB date string: YYYY-MM-DD
+        try:
+            return datetime.strptime(text[:10], "%Y-%m-%d").strftime("%d-%m-%Y")
+        except ValueError:
+            return text
+
+
+    @classmethod
+    def _format_header_value(cls, field, value):
+        """
+        Formats resolved report header values for display/API/PDF.
+        Storage/default_value can remain YYYY-MM-DD.
+        """
+        if not value:
+            return ""
+
+        input_type = str(field.get("input_type") or "").lower()
+        key = str(field.get("key") or "").lower()
+        system_key = str(field.get("system_key") or "").lower()
+
+        is_date_field = (
+            input_type == "date"
+            or key.endswith("_date")
+            or system_key.endswith("_date")
+            or system_key in {"inspection_date", "created_date"}
+        )
+
+        if is_date_field:
+            return cls._format_date_dd_mm_yyyy(value)
+
+        return str(value).strip()
+
     @classmethod
     def resolve_values(cls, checklist, request=None):
         schema = cls.get_checklist_schema(checklist)
@@ -441,12 +504,15 @@ class SafetyReportHeaderService:
             else:
                 value = str(saved_meta.get(key) or default_value or "").strip()
 
+            display_value = cls._format_header_value(field, value)
+
             resolved_fields.append(
                 {
                     **field,
-                    "value": value,
+                    "value": display_value,
                 }
             )
+
 
         visible_fields = [
             field for field in resolved_fields if field.get("visible_in_report", True)

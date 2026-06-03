@@ -18925,10 +18925,15 @@ class SafetyChecklistViewSet(
 
 
 
-    def _file_absolute_url(self, request, file_field):
+    def _file_relative_url(self, file_field):
         """
-        Build absolute URL for ImageField/FileField safely.
-        Works inside ViewSet because serializer _signature_url is not available here.
+        Return relative media URL/path for ImageField/FileField.
+
+        Keeps history API consistent with checklist detail API:
+        - checklists/media/maker_signatures/xxx.png
+        - checklists/media/checker_signatures/xxx.png
+
+        Also safely converts accidental absolute URLs back to relative paths.
         """
         if not file_field:
             return None
@@ -18941,11 +18946,14 @@ class SafetyChecklistViewSet(
         if not url:
             return None
 
-        if request:
-            return request.build_absolute_uri(url)
+        parsed = urlparse(str(url))
 
-        return url
+        # If url is absolute, keep only path.
+        if parsed.scheme and parsed.netloc:
+            url = parsed.path
 
+        # Match existing checklist detail response style: no leading slash.
+        return str(url).lstrip("/")
 
 
     def _build_safety_history_checklist_payload(self, checklist, request):
@@ -18992,14 +19000,12 @@ class SafetyChecklistViewSet(
              # Sign-off data
             "maker_name": maker_name,
             "checker_name": checker_name,
-            "maker_signature": self._file_absolute_url(
-            request,
-            getattr(checklist, "maker_signature", None),
-        ),
-        "checker_signature": self._file_absolute_url(
-            request,
-            getattr(checklist, "checker_signature", None),
-        ),
+            "maker_signature": self._file_relative_url(
+                getattr(checklist, "maker_signature", None),
+            ),
+            "checker_signature": self._file_relative_url(
+                getattr(checklist, "checker_signature", None),
+            ),
         }
         
         
