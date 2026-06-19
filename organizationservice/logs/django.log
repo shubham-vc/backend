@@ -6481,3 +6481,47 @@ TypeError: CompanyDetailsByOrganizationId.get() got an unexpected keyword argume
 [2026-05-19 16:50:28,050] WARNING django.request Not Found: /api//organizations/
 [2026-05-22 15:50:48,082] INFO django.utils.autoreload Watching for file changes with StatReloader
 [2026-05-27 15:56:01,170] INFO django.utils.autoreload Watching for file changes with StatReloader
+[2026-06-05 13:16:37,504] INFO django.utils.autoreload Watching for file changes with StatReloader
+[2026-06-05 13:16:59,341] INFO django.utils.autoreload Watching for file changes with StatReloader
+[2026-06-05 15:42:36,828] INFO django.utils.autoreload Watching for file changes with StatReloader
+[2026-06-06 13:49:50,075] INFO django.utils.autoreload Watching for file changes with StatReloader
+[2026-06-06 15:40:06,430] WARNING django.request Not Found: /
+[2026-06-06 15:40:06,584] WARNING django.request Not Found: /favicon.ico
+[2026-06-08 18:00:09,051] INFO django.utils.autoreload Watching for file changes with StatReloader
+[2026-06-09 10:26:44,753] INFO django.utils.autoreload Watching for file changes with StatReloader
+[2026-06-09 12:47:13,668] INFO django.utils.autoreload Watching for file changes with StatReloader
+[2026-06-09 16:20:52,464] INFO django.utils.autoreload Watching for file changes with StatReloader
+[2026-06-09 21:51:40,620] INFO django.utils.autoreload Watching for file changes with StatReloader
+[2026-06-10 10:21:34,736] INFO django.utils.autoreload Watching for file changes with StatReloader
+[2026-06-10 10:54:13,641] INFO django.utils.autoreload Watching for file changes with StatReloader
+[2026-06-10 10:59:58,276] WARNING django.request Unauthorized: /api/organizations/188/
+[2026-06-11 10:14:21,179] INFO django.utils.autoreload Watching for file changes with StatReloader
+[2026-06-11 14:19:51,358] INFO django.utils.autoreload Watching for file changes with StatReloader
+[2026-06-11 23:39:19,867] INFO django.utils.autoreload Watching for file changes with StatReloader
+[2026-06-12 10:16:32,000] INFO django.utils.autoreload Watching for file changes with StatReloader
+[2026-06-12 10:19:57,576] WARNING django.request Not Found: /
+[2026-06-12 10:19:57,645] WARNING django.request Not Found: /favicon.ico
+[2026-06-12 11:10:51,252] WARNING django.request Not Found: /api//organizations/
+[2026-06-12 11:10:53,470] WARNING django.request Not Found: /api//organizations/
+[2026-06-12 11:15:22,353] WARNING django.request Not Found: /api//organizations/
+[2026-06-12 11:15:24,650] WARNING django.request Not Found: /api//organizations/
+[2026-06-12 12:17:53,787] WARNING django.request Not Found: /api//organizations/
+[2026-06-12 12:18:01,008] WARNING django.request Not Found: /api//organizations/
+[2026-06-12 15:29:36,647] INFO django.utils.autoreload Watching for file changes with StatReloader
+[2026-06-12 17:09:30,756] INFO django.utils.autoreload Watching for file changes with StatReloader
+[2026-06-12 17:32:05,222] INFO django.utils.autoreload Watching for file changes with StatReloader
+[2026-06-12 17:49:46,402] INFO django.utils.autoreload Watching for file changes with StatReloader
+[2026-06-12 17:57:09,016] INFO django.utils.autoreload Watching for file changes with StatReloader
+[2026-06-12 22:18:10,746] INFO django.utils.autoreload Watching for file changes with StatReloader
+[2026-06-13 11:51:53,268] INFO django.utils.autoreload Watching for file changes with StatReloader
+[2026-06-15 12:26:28,349] INFO django.utils.autoreload Watching for file changes with StatReloader
+[2026-06-16 10:16:38,123] INFO django.utils.autoreload Watching for file changes with StatReloader
+[2026-06-16 20:14:54,033] INFO django.utils.autoreload Watching for file changes with StatReloader
+[2026-06-17 10:24:56,378] INFO django.utils.autoreload Watching for file changes with StatReloader
+[2026-06-17 17:26:38,488] WARNING django.request Not Found: /api//organizations/
+[2026-06-17 17:26:40,872] WARNING django.request Not Found: /api//organizations/
+[2026-06-17 19:02:30,194] WARNING django.request Not Found: /api//organizations/
+[2026-06-17 19:02:34,319] WARNING django.request Not Found: /api//organizations/
+[2026-06-18 10:01:45,506] INFO django.utils.autoreload Watching for file changes with StatReloader
+[2026-06-18 16:09:20,857] WARNING django.request Not Found: /api//organizations/
+[2026-06-18 16:09:22,992] WARNING django.request Not Found: /api//organizations/

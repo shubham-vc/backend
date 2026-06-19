@@ -35,6 +35,7 @@ from .models import (
     SafetyCategory,
     SafetyChecklistTemplate,
     SafetyTemplateQuestion,
+    SafetyTemplateQuestionImage,
     SafetyTemplateHeaderField,
     SafetyWorkflowTemplate,
     SafetyWorkflowStep,
@@ -585,11 +586,19 @@ class SafetyCategorySerializer(serializers.ModelSerializer):
         return attrs
 
 
+class SafetyTemplateQuestionImageSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = SafetyTemplateQuestionImage
+        fields = ["id", "image", "created_at"]
+        read_only_fields = ["id", "created_at"]
+
+
 class SafetyTemplateQuestionSerializer(serializers.ModelSerializer):
     """
     Serializer for a single question in a safety checklist template.
     Used nested inside SafetyChecklistTemplateSerializer.
     """
+    reference_images = SafetyTemplateQuestionImageSerializer(many=True, read_only=True)
 
     class Meta:
         model = SafetyTemplateQuestion
@@ -602,6 +611,7 @@ class SafetyTemplateQuestionSerializer(serializers.ModelSerializer):
             "options",
             "required",
             "photo_required",
+            "reference_images",
         ]
         read_only_fields = ["id"]
 
@@ -692,6 +702,7 @@ class SafetyChecklistTemplateSerializer(serializers.ModelSerializer):
     )
     report_logo = serializers.ImageField(required=False,allow_null=True,)
     report_logo_right = serializers.ImageField(required=False,allow_null=True)
+    authorizer_signature = serializers.ImageField(required=False, allow_null=True)
 
     class Meta:
         model = SafetyChecklistTemplate
@@ -713,6 +724,7 @@ class SafetyChecklistTemplateSerializer(serializers.ModelSerializer):
             "template_engine",
             "report_logo",
             "report_logo_right",
+            "authorizer_signature",
             "report_header_meta",
             "report_number_config",
             "report_layout",
@@ -821,6 +833,12 @@ class SafetyChecklistTemplateSerializer(serializers.ModelSerializer):
         data["report_logo_right"] = (
             instance.report_logo_right.url
             if instance.report_logo_right
+            else None
+        )
+
+        data["authorizer_signature"] = (
+            instance.authorizer_signature.url
+            if instance.authorizer_signature
             else None
         )
 

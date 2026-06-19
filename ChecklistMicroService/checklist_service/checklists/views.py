@@ -88,7 +88,11 @@ local = "konstruct.world"
 from checklists.models import StageHistory
 import os
 import requests
-import weasyprint
+try:
+    import weasyprint
+except Exception:
+    # WeasyPrint may require native GTK/Pango libraries on Windows.
+    weasyprint = None
 from django.conf import settings
 from django.template.loader import render_to_string
 from rest_framework.views import APIView
@@ -5274,7 +5278,10 @@ from django.template.loader import render_to_string
 from rest_framework import permissions, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
-import weasyprint
+try:
+    import weasyprint
+except Exception:
+    weasyprint = None
 
 from .models import Checklist, StageHistory  # adjust import paths if needed
 
@@ -7868,7 +7875,10 @@ import os
 from datetime import datetime
 
 import requests
-import weasyprint
+try:
+    import weasyprint
+except Exception:
+    weasyprint = None
 from django.conf import settings
 from django.template.loader import render_to_string
 from rest_framework import permissions, status
@@ -15790,6 +15800,9 @@ class SafetyChecklistTemplateViewSet(viewsets.ModelViewSet):
 
         if "report_logo_right" in request.FILES:
             payload["report_logo_right"] = request.FILES.get("report_logo_right")
+            
+        if "authorizer_signature" in request.FILES:
+            payload["authorizer_signature"] = request.FILES.get("authorizer_signature")
 
         return payload
 
@@ -15810,11 +15823,23 @@ class SafetyChecklistTemplateViewSet(viewsets.ModelViewSet):
 
         user = request.user
         created_by_id = getattr(user, "id", None)
-        serializer.save(created_by_id=created_by_id)
+        template = serializer.save(created_by_id=created_by_id)
+        
+        # Process question images
+        # The frontend sends them under keys like "question_{index}_images" where index is 0-based
+        from .models import SafetyTemplateQuestionImage
+        questions = template.questions.all()
+        for q in questions:
+            idx = q.order_index - 1
+            images = request.FILES.getlist(f"question_{idx}_images")
+            for img in images:
+                SafetyTemplateQuestionImage.objects.create(question=q, image=img)
 
         headers = self.get_success_headers(serializer.data)
+        # Return updated serializer data to include the saved images
+        updated_serializer = self.get_serializer(template)
         return Response(
-            serializer.data, status=status.HTTP_201_CREATED, headers=headers
+            updated_serializer.data, status=status.HTTP_201_CREATED, headers=headers
         )
 
 
@@ -20285,7 +20310,10 @@ import os
 import requests
 from django.conf import settings
 from django.template.loader import render_to_string
-import weasyprint
+try:
+    import weasyprint
+except Exception:
+    weasyprint = None
 
 from rest_framework.views import APIView
 from rest_framework.response import Response

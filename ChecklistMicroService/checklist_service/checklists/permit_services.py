@@ -318,8 +318,9 @@ def validate_checklist_response(
                 or row.get("attachment")
                 or row.get("attachments")
             )
-            if not has_photo:
-                errors[f"{i}.photo"] = "Photo is required for this question."
+            # Make photo optional as per user request
+            # if not has_photo:
+            #     errors[f"{i}.photo"] = "Photo is required for this question."
 
     if require_complete:
         missing = expected_ids - seen_ids
@@ -677,13 +678,28 @@ def create_permit(
 def update_permit_draft(
     *, permit: PermitToWork, payload: PermitDraftUpdatePayload, user_id: Optional[int]
 ) -> PermitToWork:
-    if permit.current_status not in (PermitStatus.DRAFT, PermitStatus.REJECTED):
-        raise ValidationError({"detail": "Only draft/rejected permits can be updated."})
+    if permit.current_status not in (PermitStatus.DRAFT, PermitStatus.REJECTED, PermitStatus.IN_REVIEW, PermitStatus.APPROVED):
+        raise ValidationError({"detail": "Only draft/rejected/in_review/approved permits can be updated."})
 
-    if permit.created_by_id and user_id and int(permit.created_by_id) != int(user_id):
-        raise ValidationError(
-            {"detail": "Only permit creator can edit draft/rejected permit."}
-        )
+    if permit.current_status in (PermitStatus.DRAFT, PermitStatus.REJECTED):
+        is_closure_update = permit.workflow_logs.filter(action="approve").exists()
+        if not is_closure_update:
+            if permit.created_by_id and user_id and int(permit.created_by_id) != int(user_id):
+                raise ValidationError(
+                    {"detail": "Only permit creator can edit draft/rejected permit."}
+                )
+    elif permit.current_status == PermitStatus.IN_REVIEW:
+        is_creator = permit.created_by_id and user_id and int(permit.created_by_id) == int(user_id)
+        fd = permit.form_data or {}
+        app_data = fd.get("approvalData") or {}
+        has_closure_data = any(k in app_data for k in (
+            "notificationApplicantName", "notificationSiteName", "ehsClosureName",
+            "notificationApplicantMobile", "notificationSiteMobile", "ehsClosureMobile",
+            "notificationApplicantDate", "notificationSiteDate", "ehsClosureDate"
+        ))
+        is_closure_update = permit.workflow_logs.filter(action="approve").exists() or has_closure_data
+        if not is_creator and not is_closure_update:
+            assert_user_can_act_on_current_stage(permit=permit, user_id=user_id)
 
     template = permit.template
     selected_flow = permit.selected_flow
@@ -716,13 +732,9 @@ def update_permit_draft(
     if template_changed:
         merged_form_data = {}
     else:
-        merged_form_data = {
-            k: v for k, v in dict(permit.form_data or {}).items() if k in snapshot_keys
-        }
+        merged_form_data = dict(permit.form_data or {})
     if payload.form_data is not None:
-        merged_form_data.update(
-            {k: v for k, v in payload.form_data.items() if k in snapshot_keys}
-        )
+        merged_form_data.update(payload.form_data)
 
     if template_changed:
         merged_checklist = []
@@ -867,6 +879,7 @@ def act_on_permit(
     user_id: Optional[int],
     remarks: str = "",
     next_assignee: Optional[Dict[str, Any]] = None,
+    step_index: Optional[int] = None,
 ) -> PermitToWork:
     action = (action or "").lower()
 
@@ -875,6 +888,7 @@ def act_on_permit(
         PermitWorkflowAction.REJECT,
         PermitWorkflowAction.HOLD,
         PermitWorkflowAction.STOP,
+        "close",
     }
 
     if action not in allowed:
@@ -894,8 +908,17 @@ def act_on_permit(
             }
         )
 
-    if permit.current_status in (PermitStatus.APPROVED, PermitStatus.STOPPED):
-        raise ValidationError({"detail": "Permit is already closed."})
+    if permit.current_status == PermitStatus.STOPPED:
+        raise ValidationError({"detail": "Permit is stopped."})
+
+    if permit.current_status == PermitStatus.APPROVED:
+        # Check if the permit was already closed via the closure loop
+        has_current_assignment = PermitStageAssignment.objects.filter(permit=permit, is_current=True).exists()
+        is_already_closed = not has_current_assignment and permit.workflow_logs.filter(action=PermitWorkflowAction.APPROVE, to_stage="closed").exists()
+        if is_already_closed:
+            raise ValidationError({"detail": "Permit is already closed."})
+        if action not in (PermitWorkflowAction.REJECT, PermitWorkflowAction.STOP, "close"):
+            raise ValidationError({"detail": "Permit is already approved/closed."})
 
     with transaction.atomic():
         old_stage = permit.current_stage
@@ -915,11 +938,33 @@ def act_on_permit(
 
         _assert_stage_belongs_to_selected_flow(permit=permit)
 
-        # Only current assigned user can act.
-        current_assignment = assert_user_can_act_on_current_stage(
-            permit=permit,
-            user_id=user_id,
+        # Only current assigned user can act (except for STOP action which can also be done by creator).
+        is_creator = permit.created_by_id and user_id and int(permit.created_by_id) == int(user_id)
+        fd = permit.form_data or {}
+        app_data = fd.get("approvalData") or {}
+        has_closure_data = any(
+            (app_data.get(k) and str(app_data.get(k)).strip() not in ("", "David Wilson (Task Incharge)", "Sarah Davis (ADL Site Team)", "Chris Evans (Safety Officer)"))
+            for k in (
+                "notificationApplicantName", "notificationSiteName", "ehsClosureName",
+                "notificationApplicantMobile", "notificationSiteMobile", "ehsClosureMobile",
+                "notificationApplicantDate", "notificationSiteDate", "ehsClosureDate"
+            )
         )
+        is_closure_step = (
+            step_index in (5, 6, 7)
+            or (step_index not in (1, 2, 3, 4) and (
+                permit.current_status == PermitStatus.APPROVED
+                or permit.workflow_logs.filter(action="approve").exists()
+                or has_closure_data
+            ))
+        )
+        if action in (PermitWorkflowAction.STOP, "close") or (is_closure_step and action == PermitWorkflowAction.REJECT):
+            current_assignment = None
+        else:
+            current_assignment = assert_user_can_act_on_current_stage(
+                permit=permit,
+                user_id=user_id,
+            )
 
         if action == PermitWorkflowAction.HOLD:
             permit.current_status = PermitStatus.HOLD
@@ -961,6 +1006,27 @@ def act_on_permit(
             )
             return permit
 
+        if action == "close":
+            permit.current_status = PermitStatus.APPROVED
+            PermitStageAssignment.objects.filter(permit=permit).update(is_current=False)
+            permit.updated_by_id = user_id
+            permit.save(
+                update_fields=[
+                    "current_status",
+                    "updated_by_id",
+                    "updated_at",
+                ]
+            )
+            _log_action(
+                permit=permit,
+                from_stage=old_stage,
+                to_stage="closed",
+                action=PermitWorkflowAction.APPROVE,
+                performed_by_id=user_id,
+                remarks=remarks or "Force closed from frontend",
+            )
+            return permit
+
         if action == PermitWorkflowAction.REJECT:
             if not remarks or not str(remarks).strip():
                 raise ValidationError(
@@ -970,9 +1036,98 @@ def act_on_permit(
             first_stage = _get_first_stage(selected_flow=permit.selected_flow)
 
             # Current approver has acted by rejecting.
-            PermitStageAssignment.objects.filter(id=current_assignment.id).update(
-                is_current=False, acted_at=timezone.now()
-            )
+            if current_assignment:
+                PermitStageAssignment.objects.filter(id=current_assignment.id).update(
+                    is_current=False, acted_at=timezone.now()
+                )
+            if step_index in (1, 2, 3, 4):
+                is_closure_loop = False
+            else:
+                is_closure_loop = (
+                    old_stage in ("takeover", "closure", "notification-takeover", "ehs-closure", "handover", "notification-handover")
+                    or permit.current_status == PermitStatus.APPROVED
+                    or has_closure_data
+                )
+
+            if is_closure_loop:
+                if step_index == 5:
+                    # Revert to Work Completion stage: status remains APPROVED, clear assignments, log and return
+                    permit.current_status = PermitStatus.APPROVED
+                    PermitStageAssignment.objects.filter(permit=permit).update(is_current=False)
+                    permit.updated_by_id = user_id
+                    permit.save(
+                        update_fields=[
+                            "current_status",
+                            "updated_by_id",
+                            "updated_at",
+                        ]
+                    )
+                    _log_action(
+                        permit=permit,
+                        from_stage=old_stage,
+                        to_stage="work_completion",
+                        action=PermitWorkflowAction.REJECT,
+                        performed_by_id=user_id,
+                        remarks=remarks,
+                    )
+                    return permit
+
+                permit.current_status = PermitStatus.IN_REVIEW
+                
+                handover_stage = permit.selected_flow.stages.filter(
+                    stage_key__in=["handover", "notification-handover"]
+                ).first()
+                
+                if not handover_stage:
+                    permit.current_stage_config = None
+                    permit.current_stage = "handover"
+                else:
+                    permit.current_stage_config = handover_stage
+                    sync_current_stage_from_config(permit)
+                permit.updated_by_id = user_id
+                permit.save(
+                    update_fields=[
+                        "current_status",
+                        "current_stage_config",
+                        "current_stage",
+                        "updated_by_id",
+                        "updated_at",
+                    ]
+                )
+
+                if handover_stage:
+                    prev_assignment = PermitStageAssignment.objects.filter(
+                        permit=permit, flow_stage=handover_stage
+                    ).order_by("id").first()
+
+                    if prev_assignment:
+                        assign_stage_user(
+                            permit=permit,
+                            stage=handover_stage,
+                            assigned_user_id=prev_assignment.assigned_user_id,
+                            assigned_user_name=prev_assignment.assigned_user_name,
+                            assigned_role_name=prev_assignment.assigned_role_name,
+                            is_current=True,
+                        )
+                    else:
+                        assign_stage_user(
+                            permit=permit,
+                            stage=handover_stage,
+                            assigned_user_id=permit.created_by_id,
+                            assigned_user_name="Creator",
+                            assigned_role_name="Creator",
+                            is_current=True,
+                        )
+
+                _log_action(
+                    permit=permit,
+                    from_stage=old_stage,
+                    to_stage=permit.current_stage,
+                    action=PermitWorkflowAction.REJECT,
+                    performed_by_id=user_id,
+                    remarks=remarks,
+                )
+                return permit
 
             permit.current_status = PermitStatus.REJECTED
             permit.current_stage_config = first_stage

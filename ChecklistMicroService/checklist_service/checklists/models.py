@@ -1097,6 +1097,13 @@ class SafetyChecklistTemplate(models.Model):
     )
     published_at = models.DateTimeField(null=True, blank=True)
 
+    authorizer_signature = models.ImageField(
+        upload_to="safety_template_signatures/",
+        null=True,
+        blank=True,
+        help_text="Signature of the template authorizer/creator",
+    )
+
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -1287,6 +1294,25 @@ class SafetyTemplateQuestion(models.Model):
 
     def __str__(self) -> str:
         return f"{self.order_index}. {self.text[:80]}"
+
+
+class SafetyTemplateQuestionImage(models.Model):
+    """
+    Reference images for a SafetyTemplateQuestion.
+    """
+    question = models.ForeignKey(
+        SafetyTemplateQuestion,
+        on_delete=models.CASCADE,
+        related_name="reference_images",
+    )
+    image = models.ImageField(
+        upload_to="safety_template_reference_images/",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self):
+        return f"Image for question {self.question_id}"
+
 
 
 class SafetyWorkflowTemplate(models.Model):

@@ -53,7 +53,10 @@ local="konstruct.world"
 from checklists.models import StageHistory
 import os
 import requests
-import weasyprint
+try:
+    import weasyprint
+except Exception:
+    weasyprint = None
 from django.conf import settings
 from django.template.loader import render_to_string
 from rest_framework.views import APIView

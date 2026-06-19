@@ -67,11 +67,8 @@ class Schedule(models.Model):
             models.Index(fields=["is_active"], name="ix_sched_active"),
         ]
         constraints = [
-            models.CheckConstraint(
-                check=Q(end_date__gte=F("start_date")),
-                name="chk_sched_end_gte_start",
-            ),
-        ]
+            models.CheckConstraint(condition=models.Q(('end_date__gte', models.F('start_date'))), name='chk_sched_end_gte_start')]
+        
 
     def clean(self):
         if self.start_date and self.end_date and self.end_date < self.start_date:

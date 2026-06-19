@@ -542,14 +542,17 @@ class PermitComputedFieldsMixin(serializers.Serializer):
 
 class PermitListSerializer(PermitComputedFieldsMixin, serializers.ModelSerializer):
     """Compact row for collection endpoints (no nested snapshot or logs)."""
+    template = PTWFormTemplateListSerializer(read_only=True)
 
     class Meta:
         model = PermitToWork
         fields = (
             "id",
             "template_id",
+            "template",
             "selected_flow_id",
             "template_version",
+            "form_data",
             "current_status",
             "current_stage",
             "current_stage_config_id",

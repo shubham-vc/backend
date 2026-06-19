@@ -1,0 +1,517 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>{{ permit_name }} - Permit To Work</title>
+<style>
+body { font-family: Arial, Helvetica, sans-serif; font-size: 8.5pt; color: #000; background: #fff; margin: 10px 14px; }
+
+/* ---- TABLE GRID STYLES ---- */
+.main-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-bottom: 10px;
+  page-break-inside: avoid;
+}
+.main-table th, .main-table td {
+  border: 1px solid #000;
+  padding: 5px 7px;
+  font-size: 8.5pt;
+  vertical-align: middle;
+  color: #000;
+}
+
+/* Header-specific styling */
+.header-table td {
+  padding: 4px 6px;
+  font-size: 8pt;
+}
+
+/* Background fills */
+.bg-gray {
+  background-color: #d3d3d3;
+}
+.bg-light-gray {
+  background-color: #f2f2f2;
+}
+.bg-green {
+  background-color: #e2efdb;
+}
+
+/* Notice style */
+.notice {
+  font-size: 7.5pt;
+  font-style: italic;
+  margin-top: 2px;
+  margin-bottom: 8px;
+}
+
+/* Page Break */
+.pb {
+  page-break-before: always;
+}
+
+/* Footer style */
+.footer {
+  margin-top: 15px;
+  border-top: 1px solid #000;
+  padding-top: 4px;
+  text-align: center;
+  font-size: 7.5pt;
+  color: #555;
+}
+</style>
+</head>
+<body>
+
+<!-- ===== HEADER BLOCK ===== -->
+<table class="main-table header-table">
+  <tr>
+    <td rowspan="3" style="width: 25%; text-align: center; vertical-align: middle;">
+      <div style="display: inline-block; vertical-align: middle; width: 14px; height: 14px; border: 3.5px solid #3b82f6; border-right-color: #f97316; border-radius: 50%; margin-right: 4px;"></div>
+      <span style="font-family: Arial, sans-serif; font-size: 14pt; font-weight: bold; letter-spacing: 1px; vertical-align: middle;">ARKADE</span>
+    </td>
+    <td style="width: 25%;"><strong>Format No.:</strong> {{ metadata.formatNo|default:"ADL-OH&S-F036" }}</td>
+    <td style="width: 25%;"><strong>Ref:</strong> {{ metadata.ref|default:"-" }}</td>
+    <td rowspan="3" style="width: 25%; text-align: center; vertical-align: middle;">
+      <div style="font-size: 11pt; font-weight: bold; color: #ea580c; letter-spacing: 0.5px;">SAFETY FIRST</div>
+      <div style="font-size: 6.5pt; color: #555; font-style: italic;">Think Safety, Act Safely Always</div>
+    </td>
+  </tr>
+  <tr>
+    <td><strong>Issued Date:</strong> {{ metadata.issuedDate|default:"-" }}</td>
+    <td><strong>Rev. No. &amp; Date:</strong> {{ metadata.revNo|default:"R0" }}</td>
+  </tr>
+  <tr>
+    <td><strong>Project:</strong> {{ permit.project_id|default:"-" }}</td>
+    <td><strong>PTW No.:</strong> {{ permit_no }}</td>
+  </tr>
+</table>
+
+<!-- ===== PERMIT HEADER ===== -->
+<table class="main-table" style="margin-top: -11px;">
+  <tr>
+    <td class="bg-gray" style="text-align: center; font-size: 10.5pt; font-weight: bold; padding: 6px 4px; text-transform: uppercase; letter-spacing: 0.5px;">
+      Permit To Work - {{ permit_name }}
+    </td>
+  </tr>
+</table>
+
+<!-- ===== SPECIFICATIONS BLOCK ===== -->
+<table class="main-table" style="margin-top: -11px;">
+  <tr>
+    <td style="width: 18%; font-weight: bold;">Permit Applicant:</td>
+    <td style="width: 32%;">
+      {{ creator_name }}
+      <div style="font-size: 7pt; color: #555;">(Person Responsible For Performance Of the Work (Name, &amp; Company))</div>
+    </td>
+    <td style="width: 15%; font-weight: bold;">Location:</td>
+    <td style="width: 35%;">{{ work_location_str }}</td>
+  </tr>
+  <tr>
+    <td style="font-weight: bold;">Name Of Contractor:</td>
+    <td>{{ contractor_name }}</td>
+    <td style="font-weight: bold;">No. of Workmen:</td>
+    <td>{{ num_workmen }}</td>
+  </tr>
+  <tr>
+    <td style="font-weight: bold;">Type and Scope of work:</td>
+    <td colspan="3">{{ type_scope }}</td>
+  </tr>
+  <tr>
+    <td style="font-weight: bold;">Provided PPEs:</td>
+    <td colspan="3">
+      <div style="font-size: 7.5pt; color: #555; margin-bottom: 4px;">(Tick the box against provided ppes)</div>
+      <div style="line-height: 1.7;">
+        <span style="margin-right: 14px; white-space: nowrap;">{% if 'Safety Helmet' in ppe_labels %}☑{% else %}☐{% endif %} Safety Helmet</span>
+        <span style="margin-right: 14px; white-space: nowrap;">{% if 'Safety Goggles/Face Shield' in ppe_labels %}☑{% else %}☐{% endif %} Safety Goggles/Face Shield</span>
+        <span style="margin-right: 14px; white-space: nowrap;">{% if 'Ear plug/Ear Muff' in ppe_labels %}☑{% else %}☐{% endif %} Ear plug/Ear Muff</span>
+        <span style="margin-right: 14px; white-space: nowrap;">{% if 'Dust Mask/Cansiter Mask' in ppe_labels %}☑{% else %}☐{% endif %} Dust Mask/Cansiter Mask</span>
+        <span style="margin-right: 14px; white-space: nowrap;">{% if 'Shoulder Pad' in ppe_labels %}☑{% else %}☐{% endif %} Shoulder Pad</span>
+        <span style="margin-right: 14px; white-space: nowrap;">{% if 'Hand Gloves' in ppe_labels %}☑{% else %}☐{% endif %} Hand Gloves</span>
+        <span style="margin-right: 14px; white-space: nowrap;">{% if 'High Visibilty Reflective Jack' in ppe_labels %}☑{% else %}☐{% endif %} High Visibility Reflective Jack</span>
+        <span style="margin-right: 14px; white-space: nowrap;">{% if 'Apron/Boiler Suit' in ppe_labels %}☑{% else %}☐{% endif %} Apron/Boiler Suit</span>
+        <span style="margin-right: 14px; white-space: nowrap;">{% if 'Safety Shoes' in ppe_labels %}☑{% else %}☐{% endif %} Safety Shoes</span>
+        <span style="margin-right: 14px; white-space: nowrap;">{% if 'Full Body Harness' in ppe_labels %}☑{% else %}☐{% endif %} Full Body Harness</span>
+        <span style="margin-right: 14px; white-space: nowrap;">{% if 'Fall Arrestor' in ppe_labels %}☑{% else %}☐{% endif %} Fall Arrestor</span>
+        {% if other_ppe_text %}
+        <span style="margin-right: 14px; white-space: nowrap;">☑ Other: {{ other_ppe_text }}</span>
+        {% endif %}
+      </div>
+    </td>
+  </tr>
+</table>
+
+<!-- ===== GAS/TEST REQUIRED SECTION ===== -->
+{% if fd.testRequiredState %}
+<table class="main-table">
+  <tr>
+    <td colspan="5" class="bg-gray" style="text-align: center; font-weight: bold; text-transform: uppercase;">
+      TEST REQUIRED &mdash; Gas Test Results
+    </td>
+  </tr>
+  <tr class="bg-light-gray" style="font-weight: bold; text-align: center;">
+    <td style="width: 8%;">S.No</td>
+    <td style="text-align: left; width: 35%;">Gas Test Result</td>
+    <td style="width: 17%;">Permissible Limit</td>
+    <td style="width: 20%;">Reading</td>
+    <td style="width: 20%;">Remark</td>
+  </tr>
+  {% for id, val in fd.testRequiredState.items %}
+  <tr>
+    <td style="text-align: center;">{{ id }}</td>
+    <td>{{ val.gas|default:"-" }}</td>
+    <td style="text-align: center;">{{ val.limit|default:"-" }}</td>
+    <td style="text-align: center;">{{ val.reading|default:"-" }}</td>
+    <td>{{ val.remark|default:"-" }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% endif %}
+
+<!-- ===== CHECK POINTS BLOCK ===== -->
+<table class="main-table">
+  <tr>
+    <td colspan="8" class="bg-gray" style="text-align: center; font-weight: bold; text-transform: uppercase; padding: 5px;">
+      {{ permit_name }} - Check Points
+    </td>
+  </tr>
+  {% if permit_name|lower == 'blasting work permit (v1)' or permit_name|lower == 'blasting work' %}
+  <tr>
+    <td colspan="8" style="font-size: 7.5pt; font-style: italic; background-color: #fafafa; line-height: 1.3;">
+      Blasting: "blasting" means the cleaning, smoothing, roughening, cutting, preparation or removal of the surface or part of the surface of any building, ship or article using an abrasive propelled or blasted against the building, ship or article by compressed air or steam, by a wheel or by any similar means, excluding hydro-jetting.
+    </td>
+  </tr>
+  {% endif %}
+  <tr class="bg-light-gray" style="font-weight: bold; text-align: center;">
+    <td style="width: 6%;" rowspan="2">Sr. No</td>
+    <td style="width: 58%; text-align: left;" rowspan="2">Measure</td>
+    <td colspan="6" style="width: 36%;">Remarks</td>
+  </tr>
+  <tr class="bg-light-gray" style="font-weight: bold; text-align: center;">
+    <td style="width: 6%;">YES</td>
+    <td style="width: 6%;"></td>
+    <td style="width: 6%;">NO</td>
+    <td style="width: 6%;"></td>
+    <td style="width: 6%;">NA</td>
+    <td style="width: 6%;"></td>
+  </tr>
+
+  {% for q in questions_answers %}
+    {% if permit_name|lower == 'blasting work permit (v1)' or permit_name|lower == 'blasting work' %}
+      {% if forloop.first %}
+      <tr class="bg-green" style="font-weight: bold;">
+        <td colspan="8">A. Before Blasting</td>
+      </tr>
+      {% endif %}
+      {% if forloop.counter == 21 %}
+      <tr class="bg-green" style="font-weight: bold;">
+        <td colspan="8">B. After Blasting</td>
+      </tr>
+      {% endif %}
+    {% endif %}
+    <tr>
+      <td style="text-align: center;">
+        {% if permit_name|lower == 'blasting work permit (v1)' or permit_name|lower == 'blasting work' %}
+          {% if forloop.counter <= 20 %}
+            {{ forloop.counter }}
+          {% else %}
+            {{ forloop.counter|add:"-20" }}
+          {% endif %}
+        {% else %}
+          {{ forloop.counter }}
+        {% endif %}
+      </td>
+      <td>{{ q.question }}</td>
+      <td style="text-align: center; font-size: 7.5pt; border-right: none;">YES</td>
+      <td style="text-align: center; font-size: 11pt; font-weight: bold; border-left: none;">
+        {% if q.answer|lower == 'yes' or q.answer|lower == 'true' %}☑{% else %}☐{% endif %}
+      </td>
+      <td style="text-align: center; font-size: 7.5pt; border-right: none; border-left: 1px solid #000;">NO</td>
+      <td style="text-align: center; font-size: 11pt; font-weight: bold; border-left: none;">
+        {% if q.answer|lower == 'no' or q.answer|lower == 'false' %}☑{% else %}☐{% endif %}
+      </td>
+      <td style="text-align: center; font-size: 7.5pt; border-right: none; border-left: 1px solid #000;">NA</td>
+      <td style="text-align: center; font-size: 11pt; font-weight: bold; border-left: none;">
+        {% if q.answer|lower == 'na' or q.answer|lower == 'n/a' or q.answer == '' %}☑{% else %}☐{% endif %}
+      </td>
+    </tr>
+  {% empty %}
+    <tr>
+      <td style="text-align: center;">-</td>
+      <td colspan="7" style="color: #9ca3af; font-style: italic;">No check points available.</td>
+    </tr>
+  {% endfor %}
+</table>
+
+<!-- ===== PERFORMANCE OF WORK ===== -->
+<table class="main-table">
+  <tr>
+    <td colspan="2" class="bg-gray" style="font-weight: bold; text-transform: uppercase;">
+      Performance of Work
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" style="font-size: 8pt; line-height: 1.4; font-style: italic;">
+      I confirm that I have been given charge of the above mentioned work and I will take all necessary precaution to avoid danger to the workers engaged at the above site as well as property. I will abide by the recommendations of the safety engineer and implement them and will assign jobs to only trained personal.
+    </td>
+  </tr>
+  <tr>
+    <td style="width: 50%;">
+      <strong>Authorized Applicant of Contractor:</strong><br>
+      <div style="margin-top: 6px; min-height: 35px;">
+        Name: {{ perf.name|default:creator_name }}<br>
+        Date/Time: {{ perf.dateTime|default:permit.created_at|date:"d-m-Y H:i" }}
+      </div>
+    </td>
+    <td style="width: 50%;">
+      <strong>Mobile No:</strong> {{ perf.mobileNumber|default:fd.emergency_contact|default:"-" }}<br>
+      <strong>Signature:</strong> <span style="font-family: 'Brush Script MT', 'Lucida Handwriting', 'Segoe Script', cursive; font-style: italic; font-size: 14pt; color: #1e3a8a; font-weight: normal;">{{ perf.name|default:creator_name }}</span>
+    </td>
+  </tr>
+</table>
+
+{% if rejection_desc %}
+<table class="main-table" style="border: 1.5px solid #dc2626;">
+  <tr style="background-color: #fef2f2;">
+    <td style="color: #991b1b; font-weight: bold; font-size: 8.5pt;">
+      ⚠ Rejection Remarks / Corrections Required
+    </td>
+  </tr>
+  <tr>
+    <td style="color: #7f1d1d; font-size: 8.5pt;">
+      {{ rejection_desc }}
+    </td>
+  </tr>
+</table>
+{% endif %}
+
+<div class="pb"></div>
+
+<!-- ===================================================
+     ISSUE OF WORK PERMIT — Steps 1 to 4
+     =================================================== -->
+<table class="main-table">
+  <tr>
+    <td colspan="2" class="bg-gray" style="text-align: center; font-weight: bold; text-transform: uppercase; padding: 6px;">
+      Issue of Work Permit
+    </td>
+  </tr>
+  {% if contractor_name|lower == 'arkade developer' or contractor_name|lower == 'contractor 3' or contractor_name|lower == 'other' %}
+  <tr>
+    <td colspan="2" style="vertical-align: top;">
+      <strong>1. Check of EHS Measure and Isolation Action</strong>
+      <div style="font-size: 7.5pt; color: #555; margin-top: 3px; line-height: 1.3;">
+        Identified EHS measure / isolation actions: The precaution and safe condition mentioned in checkpoints have been verified &amp; satisfactory and allowed to work.
+      </div>
+      <div style="margin-top: 8px; font-size: 8pt; line-height: 1.4;">
+        <strong>Contractor EHS Engineer / Manager:</strong>
+        {% if approval_data.ehsMeasureName %}
+          <div style="margin-top: 3px;">
+            Name: {{ approval_data.ehsMeasureName }}<br>
+            Date: {{ approval_data.ehsMeasureDate }} &nbsp;&nbsp;&nbsp;&nbsp; Mobile: {{ approval_data.ehsMeasureMobile|default:"-" }}<br>
+            Signature: <span style="font-family: 'Brush Script MT', 'Lucida Handwriting', 'Segoe Script', cursive; font-style: italic; font-size: 14pt; color: #1e3a8a; font-weight: normal;">{{ approval_data.ehsMeasureName }}</span>
+          </div>
+        {% else %}
+          <br><span style="color: #9ca3af; font-style: italic;">_______________________ (Pending)</span>
+        {% endif %}
+      </div>
+    </td>
+  </tr>
+  {% else %}
+  <tr>
+    <td style="width: 50%; vertical-align: top;">
+      <strong>1. Check of EHS Measure and Isolation Action</strong>
+      <div style="font-size: 7.5pt; color: #555; margin-top: 3px; line-height: 1.3;">
+        Identified EHS measure / isolation actions: The precaution and safe condition mentioned in checkpoints have been verified &amp; satisfactory and allowed to work.
+      </div>
+      <div style="margin-top: 8px; font-size: 8pt; line-height: 1.4;">
+        <strong>Contractor EHS Engineer / Manager:</strong>
+        {% if approval_data.ehsMeasureName %}
+          <div style="margin-top: 3px;">
+            Name: {{ approval_data.ehsMeasureName }}<br>
+            Date: {{ approval_data.ehsMeasureDate }} &nbsp;&nbsp;&nbsp;&nbsp; Mobile: {{ approval_data.ehsMeasureMobile|default:"-" }}<br>
+            Signature: <span style="font-family: 'Brush Script MT', 'Lucida Handwriting', 'Segoe Script', cursive; font-style: italic; font-size: 14pt; color: #1e3a8a; font-weight: normal;">{{ approval_data.ehsMeasureName }}</span>
+          </div>
+        {% else %}
+          <br><span style="color: #9ca3af; font-style: italic;">_______________________ (Pending)</span>
+        {% endif %}
+      </div>
+    </td>
+    <td style="width: 50%; vertical-align: top;">
+      <strong>2. Work Authorization From Contractor</strong>
+      <div style="font-size: 7.5pt; color: #555; margin-top: 3px; line-height: 1.3;">
+        Authorized person (Contractor) (PM / Engineer / Task in charge)
+      </div>
+      <div style="margin-top: 8px; font-size: 8pt; line-height: 1.4;">
+        <strong>Site Manager/Area Incharge/Sr. Engineer:</strong>
+        {% if approval_data.authContractorName %}
+          <div style="margin-top: 3px;">
+            Name: {{ approval_data.authContractorName }}<br>
+            Date: {{ approval_data.authContractorDate }} &nbsp;&nbsp;&nbsp;&nbsp; Mobile: {{ approval_data.authContractorMobile|default:"-" }}<br>
+            Signature: <span style="font-family: 'Brush Script MT', 'Lucida Handwriting', 'Segoe Script', cursive; font-style: italic; font-size: 14pt; color: #1e3a8a; font-weight: normal;">{{ approval_data.authContractorName }}</span>
+          </div>
+        {% else %}
+          <br><span style="color: #9ca3af; font-style: italic;">_______________________ (Pending)</span>
+        {% endif %}
+      </div>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" style="vertical-align: top;">
+      <strong>3. Work Release Authority</strong>
+      <div style="font-size: 7.5pt; color: #555; margin-top: 3px; line-height: 1.3;">
+        Verified: Checklist / isolation action and specific EHS measures. Work location visited and controls checked.
+      </div>
+      <div style="margin-top: 8px; font-size: 8pt; line-height: 1.4;">
+        <strong>ADL Site Team (PM / Engineer / Task Incharge):</strong>
+        {% if approval_data.releaseAuthName %}
+          <div style="margin-top: 3px;">
+            Name: {{ approval_data.releaseAuthName }}<br>
+            Date: {{ approval_data.releaseAuthDate }} &nbsp;&nbsp;&nbsp;&nbsp; Mobile: {{ approval_data.releaseAuthMobile|default:"-" }}<br>
+            Signature: <span style="font-family: 'Brush Script MT', 'Lucida Handwriting', 'Segoe Script', cursive; font-style: italic; font-size: 14pt; color: #1e3a8a; font-weight: normal;">{{ approval_data.releaseAuthName }}</span>
+          </div>
+        {% else %}
+          <br><span style="color: #9ca3af; font-style: italic;">_______________________ (Pending)</span>
+        {% endif %}
+      </div>
+    </td>
+  </tr>
+  {% endif %}
+</table>
+
+<div class="notice">
+  * Note: ADL Safety engineer is authorized to visit and cross check safety measure at permit locations and in case of non-adherence, can STOP the work.
+</div>
+
+<!-- ===================================================
+     CLOSURE OF WORK PERMIT — Steps 5 to 7
+     =================================================== -->
+<table class="main-table">
+  <tr>
+    <td colspan="2" class="bg-gray" style="text-align: center; font-weight: bold; text-transform: uppercase; padding: 6px;">
+      Closure of Work Permit
+    </td>
+  </tr>
+  <tr>
+    <td style="width: 50%; vertical-align: top;">
+      <strong>5. Notification of Completion</strong>
+      <div style="font-size: 7.5pt; color: #555; margin-top: 3px; line-height: 1.3;">
+        Work completed as specified. Safe house-keeping ensured.
+      </div>
+      <div style="margin-top: 8px; font-size: 8pt; line-height: 1.4;">
+        <strong>Applicant of Contractor (PM / Engineer / Task Incharge):</strong>
+        {% if approval_data.notificationApplicantName %}
+          <div style="margin-top: 3px;">
+            Name: {{ approval_data.notificationApplicantName }}<br>
+            Date: {{ approval_data.notificationApplicantDate }} &nbsp;&nbsp;&nbsp;&nbsp; Mobile: {{ approval_data.notificationApplicantMobile|default:"-" }}<br>
+            Signature: <span style="font-family: 'Brush Script MT', 'Lucida Handwriting', 'Segoe Script', cursive; font-style: italic; font-size: 14pt; color: #1e3a8a; font-weight: normal;">{{ approval_data.notificationApplicantName }}</span>
+          </div>
+        {% else %}
+          <br><span style="color: #9ca3af; font-style: italic;">_______________________ (Pending)</span>
+        {% endif %}
+      </div>
+    </td>
+    <td style="width: 50%; vertical-align: top;">
+      <strong>6. Work Completion Handover</strong>
+      <div style="font-size: 7.5pt; color: #555; margin-top: 3px; line-height: 1.3;">
+        Work completion verified and area handed back to operation.
+      </div>
+      <div style="margin-top: 8px; font-size: 8pt; line-height: 1.4;">
+        <strong>ADL Site Team (PM / Engineer / Task Incharge):</strong>
+        {% if approval_data.notificationSiteName %}
+          <div style="margin-top: 3px;">
+            Name: {{ approval_data.notificationSiteName }}<br>
+            Date: {{ approval_data.notificationSiteDate }} &nbsp;&nbsp;&nbsp;&nbsp; Mobile: {{ approval_data.notificationSiteMobile|default:"-" }}<br>
+            Signature: <span style="font-family: 'Brush Script MT', 'Lucida Handwriting', 'Segoe Script', cursive; font-style: italic; font-size: 14pt; color: #1e3a8a; font-weight: normal;">{{ approval_data.notificationSiteName }}</span>
+          </div>
+        {% else %}
+          <br><span style="color: #9ca3af; font-style: italic;">_______________________ (Pending)</span>
+        {% endif %}
+      </div>
+    </td>
+  </tr>
+</table>
+
+<!-- ===================================================
+     TBT TRAINING ATTENDANCE SHEET
+     =================================================== -->
+<table class="main-table">
+  <tr>
+    <td colspan="4" class="bg-gray" style="text-align: center; font-weight: bold; text-transform: uppercase;">
+      TBT Training Attendance Sheet
+    </td>
+  </tr>
+  <tr>
+    <td style="width: 25%;"><strong>Format No.:</strong> ADL-OH&amp;S-F003</td>
+    <td style="width: 25%;"><strong>Revision No.:</strong> R0</td>
+    <td style="width: 25%;"><strong>Issued Date:</strong> 1st September 25</td>
+    <td style="width: 25%;"><strong>Date of Training:</strong> {{ permit.created_at|date:"d-m-Y" }}</td>
+  </tr>
+  <tr>
+    <td colspan="2"><strong>Project:</strong> {{ permit.project_id|default:"-" }}</td>
+    <td colspan="2"><strong>Contractor Name:</strong> {{ contractor_name }}</td>
+  </tr>
+  <tr>
+    <td colspan="4"><strong>Topic Discussed:</strong> {{ tbt_topic }}</td>
+  </tr>
+</table>
+
+<table class="main-table" style="margin-top: -11px;">
+  <tr class="bg-light-gray" style="font-weight: bold; text-align: center;">
+    <td style="width: 8%;">SN</td>
+    <td style="width: 32%;">Name of Person</td>
+    <td style="width: 30%;">Name of Contractor</td>
+    <td style="width: 30%;">Designation</td>
+  </tr>
+  {% for att in attendees %}
+  <tr>
+    <td style="text-align: center;">{{ forloop.counter }}</td>
+    <td style="font-weight: bold;">{{ att.name|default:"-" }}</td>
+    <td>{{ att.contractorName|default:"-" }}</td>
+    <td>{{ att.designation|default:"-" }}</td>
+  </tr>
+  {% empty %}
+  <tr>
+    <td style="text-align: center;">-</td>
+    <td colspan="3" style="color: #9ca3af; font-style: italic; text-align: center;">No attendance records.</td>
+  </tr>
+  {% endfor %}
+</table>
+
+<!-- ===================================================
+     VERIFICATION IMAGES
+     =================================================== -->
+{% if uploaded_images %}
+<table class="main-table">
+  <tr>
+    <td class="bg-gray" style="text-align: center; font-weight: bold; text-transform: uppercase;">
+      Verification Check Point Images
+    </td>
+  </tr>
+  <tr>
+    <td>
+      <div style="display: flex; flex-wrap: wrap; gap: 10px; justify-content: flex-start; padding: 5px;">
+        {% for img in uploaded_images %}
+        <div style="border: 1px solid #000; padding: 4px; background: #fff; width: 220px; page-break-inside: avoid;">
+          <div style="font-size: 7.5pt; font-weight: bold; margin-bottom: 3px;">Q{{ img.index }}: {{ img.question|slice:":40" }}...</div>
+          {% if img.url %}
+          <img src="{{ img.url }}" style="width: 100%; height: auto; max-height: 120px; display: block;" />
+          {% else %}
+          <div style="font-size: 7pt; color: #9ca3af; font-style: italic; text-align: center; padding: 20px 0;">Image not available</div>
+          {% endif %}
+        </div>
+        {% endfor %}
+      </div>
+    </td>
+  </tr>
+</table>
+{% endif %}
+
+<!-- ===== FOOTER ===== -->
+<div class="footer">
+  Generated via Arkade Developer Platform &bull; Electronic PTW Document &bull; {{ permit_no }} &bull; {{ permit.created_at|date:"d-m-Y" }}
+</div>
+
+</body>
+</html>

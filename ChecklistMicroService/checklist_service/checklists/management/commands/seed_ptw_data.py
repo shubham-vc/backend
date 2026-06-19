@@ -1,3 +1,6 @@
+import os
+import re
+import openpyxl
 from django.core.management.base import BaseCommand
 from django.db import transaction
 
@@ -15,29 +18,53 @@ from checklists.permit_models import (
 
 
 class Command(BaseCommand):
-    help = "Seed idempotent PTW configuration data (fields, checklists, flows, templates)."
+    help = "Seed idempotent PTW configuration data dynamically from Excel files."
+
+    def safe_write(self, msg, style_func=None):
+        safe_msg = msg.encode("ascii", "replace").decode("ascii")
+        if style_func:
+            self.stdout.write(style_func(safe_msg))
+        else:
+            self.stdout.write(safe_msg)
 
     def handle(self, *args, **options):
         counters = {"created": 0, "updated": 0}
 
+        excel_files, permit_dir = self._get_permit_excel_files()
+        if not excel_files:
+            self.safe_write(f"No Excel permit templates found in {permit_dir}", self.style.ERROR)
+            return
+
+        self.safe_write(f"Found {len(excel_files)} Excel permit templates in {permit_dir}")
+
+        templates_data = []
+        for path in excel_files:
+            try:
+                t_data = self._parse_excel_permit(path)
+                templates_data.append(t_data)
+                self.safe_write(f"Parsed `{os.path.basename(path)}` -> `{t_data['code']}` with {len(t_data['questions'])} questions")
+            except Exception as e:
+                self.safe_write(f"Failed to parse {os.path.basename(path)}: {e}", self.style.ERROR)
+
         with transaction.atomic():
             field_map = self._seed_field_definitions(counters)
-            checklist_map = self._seed_checklists(counters)
+            checklist_map = self._seed_checklists(counters, templates_data)
             flow_map = self._seed_approval_flows(counters)
-            report_map = self._seed_report_templates(counters)
+            report_map = self._seed_report_templates(counters, templates_data)
             self._seed_form_templates(
                 counters=counters,
                 field_map=field_map,
                 checklist_map=checklist_map,
                 flow_map=flow_map,
                 report_map=report_map,
+                templates_data=templates_data,
             )
 
-        self.stdout.write("")
-        self.stdout.write(self.style.SUCCESS("PTW seed complete."))
-        self.stdout.write(f"Created: {counters['created']}")
-        self.stdout.write(f"Updated: {counters['updated']}")
-        self.stdout.write("Command is idempotent and safe to re-run.")
+        self.safe_write("")
+        self.safe_write("PTW seed complete.", self.style.SUCCESS)
+        self.safe_write(f"Created: {counters['created']}")
+        self.safe_write(f"Updated: {counters['updated']}")
+        self.safe_write("Command is idempotent and safe to re-run.")
 
     def _bump(self, counters, created):
         if created:
@@ -46,8 +73,137 @@ class Command(BaseCommand):
         counters["updated"] += 1
         return "updated"
 
+    def _get_permit_excel_files(self):
+        current_dir = os.path.dirname(os.path.abspath(__file__))
+        permit_dir = os.path.abspath(os.path.join(current_dir, "..", "..", "..", "..", "..", "Work Permits"))
+        
+        if not os.path.exists(permit_dir):
+            permit_dir = r"D:\KONSTJRUCT\BE-konstruct\Work Permits"
+            
+        if not os.path.exists(permit_dir):
+            return [], permit_dir
+            
+        files = []
+        for fname in os.listdir(permit_dir):
+            if fname.endswith(".xlsx") and not fname.startswith("~$"):
+                files.append(os.path.join(permit_dir, fname))
+        # Sort alphabetically for consistency
+        files.sort()
+        return files, permit_dir
+
+    def _parse_excel_permit(self, path):
+        filename = os.path.basename(path)
+        fname_clean = filename.replace(".xlsx", "").strip()
+        fname_clean = fname_clean.replace("WOKR", "WORK")
+        
+        words = [w.capitalize() for w in fname_clean.split()]
+        name = " ".join(words)
+        if not name.endswith("Permit"):
+            name = f"{name} Permit"
+            
+        code_base = fname_clean.lower().replace(" ", "_")
+        if code_base.endswith("_permit"):
+            code_base = code_base[:-7]
+            
+        code_map = {
+            "confined_space_work": "ptw_confined_space",
+            "hot_work": "ptw_hot_work",
+            "blasting_work": "ptw_blasting_work",
+            "electrical_work": "ptw_electrical_work",
+            "excavation_work": "ptw_excavation_work",
+            "general_work": "ptw_general_work",
+            "height_work": "ptw_height_work",
+            "lifting": "ptw_lifting",
+            "night_work": "ptw_night_work",
+            "open_manhole_cutout": "ptw_open_manhole_cutout",
+        }
+        clean_key = code_base
+        if clean_key in code_map:
+            code = code_map[clean_key]
+        else:
+            code = f"ptw_{clean_key}"
+            
+        checklist_name = name.replace(" Permit", " checklist")
+        report_name = name.replace(" Permit", " PTW Report")
+        
+        questions = []
+        wb = openpyxl.load_workbook(path, data_only=True)
+        ws = wb.active
+        
+        in_checklist = False
+        seen_keys = set()
+        
+        for row in ws.iter_rows(values_only=True):
+            cells = [str(c).strip() if c is not None else "" for c in row]
+            non_empty = [c for c in cells if c]
+            if not non_empty:
+                continue
+            
+            row_str = " | ".join(non_empty)
+            if any(term in row_str.lower() for term in ["check points", "check-points", "sr. no", "measure"]):
+                in_checklist = True
+                continue
+                
+            if in_checklist:
+                if any(term in row_str.lower() for term in ["performance of work", "authorized applicant", "ehs measure", "work authorization", "loto / shut-down"]):
+                    in_checklist = False
+                    continue
+                    
+                first_val = cells[0]
+                second_val = cells[1] if len(cells) > 1 else ""
+                
+                is_num = False
+                q_text = ""
+                
+                try:
+                    float(first_val)
+                    is_num = True
+                    q_text = second_val
+                except ValueError:
+                    try:
+                        float(second_val)
+                        is_num = True
+                        q_text = cells[2] if len(cells) > 2 else ""
+                    except ValueError:
+                        pass
+                        
+                if is_num and q_text:
+                    q_text = re.sub(r'\s+', ' ', q_text).strip()
+                    opts = [{"value": "Yes", "submission": "P"}, {"value": "No", "submission": "F"}, {"value": "NA", "submission": "NA"}]
+                    
+                    # Restrict key characters to ASCII standard alphanumeric
+                    slug_words = re.findall(r'[a-z0-9]+', q_text.lower())
+                    key = "_".join(slug_words[:4])
+                    if not key:
+                        key = "question"
+                    
+                    orig_key = key
+                    idx = 1
+                    while key in seen_keys:
+                        key = f"{orig_key}_{idx}"
+                        idx += 1
+                    seen_keys.add(key)
+                    
+                    photo_required = "photo" in q_text.lower() or "attach" in q_text.lower() or "oxygen" in q_text.lower() or "combustible" in q_text.lower()
+                    
+                    questions.append({
+                        "key": key,
+                        "question": q_text,
+                        "options": opts,
+                        "photo_required": photo_required,
+                    })
+                    
+        return {
+            "code": code,
+            "name": name,
+            "checklist_name": checklist_name,
+            "report_name": report_name,
+            "description": f"Permit template for {name.lower()}.",
+            "questions": questions
+        }
+
     def _seed_field_definitions(self, counters):
-        self.stdout.write("Seeding PTW field definitions...")
+        self.safe_write("Seeding PTW field definitions...")
         specs = [
             {
                 "key": "applicant_name",
@@ -66,6 +222,24 @@ class Command(BaseCommand):
                 "default_value": "",
                 "validation_rules": {"min_length": 2, "max_length": 120},
                 "help_text": "Agency or contractor company name.",
+            },
+            {
+                "key": "no_of_workmen",
+                "label": "Number of Workmen",
+                "field_type": "number",
+                "required_default": False,
+                "default_value": None,
+                "validation_rules": {},
+                "help_text": "Number of workmen engaged in the activity.",
+            },
+            {
+                "key": "permit_validity",
+                "label": "Permit Validity",
+                "field_type": "text",
+                "required_default": False,
+                "default_value": "1 day",
+                "validation_rules": {"max_length": 64},
+                "help_text": "Work permit validity description (e.g. 1 day).",
             },
             {
                 "key": "work_location",
@@ -115,11 +289,22 @@ class Command(BaseCommand):
             {
                 "key": "tools_required",
                 "label": "Tools Required",
-                "field_type": "array",
+                "field_type": "multi_select",
                 "required_default": False,
                 "default_value": [],
-                "validation_rules": {"min_items": 0, "max_items": 50},
-                "help_text": "List of tools/equipment to be used.",
+                "validation_rules": {
+                    "options": [
+                        "Hand Tools",
+                        "Power Tools",
+                        "Ladders",
+                        "Scaffolding",
+                        "Gas Detector",
+                        "Welding Machine",
+                        "Fire Extinguisher",
+                        "Lockout Tagout (LOTO) Kit",
+                    ]
+                },
+                "help_text": "Required tools/equipment checklist.",
             },
             {
                 "key": "ppe_required",
@@ -130,11 +315,16 @@ class Command(BaseCommand):
                 "validation_rules": {
                     "options": [
                         "Safety Helmet",
-                        "Safety Shoes",
-                        "Face Shield",
+                        "Safety Goggles/Face Shield",
+                        "Ear plug/Ear Muff",
+                        "Dust Mask/Cansiter Mask",
+                        "Shoulder Pad",
                         "Hand Gloves",
-                        "Harness",
-                        "Respirator",
+                        "High Visibilty Reflective Jack",
+                        "Apron/Boiler Suit",
+                        "Safety Shoes",
+                        "Full Body Harness",
+                        "Fall Arrestor",
                     ]
                 },
                 "help_text": "Required PPE checklist.",
@@ -175,116 +365,44 @@ class Command(BaseCommand):
                 },
             )
             state = self._bump(counters, created)
-            self.stdout.write(f"  - {state}: field `{key}`")
+            self.safe_write(f"  - {state}: field `{key}`")
             result[key] = obj
         return result
 
-    def _seed_checklists(self, counters):
-        self.stdout.write("Seeding PTW checklist templates and questions...")
-        templates = [
-            {
-                "name": "Hot Work checklist",
-                "description": "Checklist for welding, cutting, grinding, and spark-producing activities.",
-                "questions": [
-                    (
-                        "fire_extinguisher_ready",
-                        "Fire extinguisher available, charged, and near worksite?",
-                        [{"value": "Yes", "submission": "P"}, {"value": "No", "submission": "F"}],
-                        False,
-                        1,
-                    ),
-                    (
-                        "combustible_removed",
-                        "Combustible materials removed or protected from sparks?",
-                        [{"value": "Yes", "submission": "P"}, {"value": "No", "submission": "F"}],
-                        True,
-                        2,
-                    ),
-                    (
-                        "gas_test_done",
-                        "Gas test completed before starting hot work?",
-                        [
-                            {"value": "Yes", "submission": "P"},
-                            {"value": "No", "submission": "F"},
-                            {"value": "NA", "submission": "NA"},
-                        ],
-                        False,
-                        3,
-                    ),
-                    (
-                        "fire_watch_assigned",
-                        "Dedicated fire watch assigned during and after activity?",
-                        [{"value": "Yes", "submission": "P"}, {"value": "No", "submission": "F"}],
-                        False,
-                        4,
-                    ),
-                ],
-            },
-            {
-                "name": "Confined Space checklist",
-                "description": "Checklist for confined area entry, monitoring, and rescue readiness.",
-                "questions": [
-                    (
-                        "entry_permit_displayed",
-                        "Confined space entry permit displayed at entry point?",
-                        [{"value": "Yes", "submission": "P"}, {"value": "No", "submission": "F"}],
-                        False,
-                        1,
-                    ),
-                    (
-                        "oxygen_level_checked",
-                        "Oxygen level tested and within acceptable limits?",
-                        [{"value": "Yes", "submission": "P"}, {"value": "No", "submission": "F"}],
-                        True,
-                        2,
-                    ),
-                    (
-                        "continuous_monitoring",
-                        "Continuous atmospheric monitoring available during work?",
-                        [{"value": "Yes", "submission": "P"}, {"value": "No", "submission": "F"}],
-                        False,
-                        3,
-                    ),
-                    (
-                        "rescue_plan_ready",
-                        "Rescue and retrieval plan briefed and equipment available?",
-                        [{"value": "Yes", "submission": "P"}, {"value": "No", "submission": "F"}],
-                        False,
-                        4,
-                    ),
-                ],
-            },
-        ]
-
+    def _seed_checklists(self, counters, templates_data):
+        self.safe_write("Seeding PTW checklist templates and questions...")
         checklist_map = {}
-        for template in templates:
+        for t_data in templates_data:
             checklist_obj, created = PTWChecklistTemplate.objects.update_or_create(
-                name=template["name"],
-                defaults={"description": template["description"], "is_active": True},
+                name=t_data["checklist_name"],
+                defaults={"description": f"Checklist for {t_data['name'].lower()}.", "is_active": True},
             )
             state = self._bump(counters, created)
-            self.stdout.write(f"  - {state}: checklist template `{template['name']}`")
-            checklist_map[template["name"]] = checklist_obj
+            self.safe_write(f"  - {state}: checklist template `{t_data['checklist_name']}`")
+            checklist_map[t_data["checklist_name"]] = checklist_obj
 
-            for key, question, options, photo_required, sort_order in template["questions"]:
+            # Clear old questions to avoid unique constraints conflicts
+            PTWChecklistQuestion.objects.filter(template=checklist_obj).delete()
+
+            for idx, q in enumerate(t_data["questions"], start=1):
                 question_obj, question_created = PTWChecklistQuestion.objects.update_or_create(
                     template=checklist_obj,
-                    key=key,
+                    key=q["key"],
                     defaults={
-                        "question": question,
-                        "options": options,
-                        "photo_required": photo_required,
-                        "sort_order": sort_order,
+                        "question": q["question"],
+                        "options": q["options"],
+                        "photo_required": q["photo_required"],
+                        "sort_order": idx,
                         "is_active": True,
                     },
                 )
                 q_state = self._bump(counters, question_created)
-                self.stdout.write(f"    - {q_state}: question `{question_obj.key}`")
+                self.safe_write(f"    - {q_state}: question `{question_obj.key}`")
 
         return checklist_map
 
     def _seed_approval_flows(self, counters):
-        self.stdout.write("Seeding PTW approval flows and stages...")
+        self.safe_write("Seeding PTW approval flows and stages...")
         flows = [
             {
                 "code": "ptw_flow_checker_supervisor_checker",
@@ -318,7 +436,7 @@ class Command(BaseCommand):
                 },
             )
             state = self._bump(counters, created)
-            self.stdout.write(f"  - {state}: flow `{flow['code']}`")
+            self.safe_write(f"  - {state}: flow `{flow['code']}`")
             flow_map[flow["code"]] = flow_obj
 
             for stage_key, stage_label, role_name, sort_order, requires_signature, is_final_stage in flow["stages"]:
@@ -335,94 +453,30 @@ class Command(BaseCommand):
                     },
                 )
                 s_state = self._bump(counters, stage_created)
-                self.stdout.write(f"    - {s_state}: stage `{stage_obj.stage_key}`")
+                self.safe_write(f"    - {s_state}: stage `{stage_obj.stage_key}`")
 
         return flow_map
 
-    def _seed_report_templates(self, counters):
-        self.stdout.write("Seeding PTW report templates...")
-        templates = [
-            {
-                "name": "Hot Work PTW Report",
-                "description": "Default report layout for hot work permits.",
-            },
-            {
-                "name": "Confined Space PTW Report",
-                "description": "Default report layout for confined space permits.",
-            },
-        ]
-
+    def _seed_report_templates(self, counters, templates_data):
+        self.safe_write("Seeding PTW report templates...")
         report_map = {}
-        for item in templates:
+        for t_data in templates_data:
             obj, created = PTWReportTemplate.objects.update_or_create(
-                name=item["name"],
+                name=t_data["report_name"],
                 defaults={
-                    "description": item["description"],
+                    "description": f"Default report layout for {t_data['name'].lower()}.",
                     "html_template": "",
                     "placeholder_config": {},
                     "is_active": True,
                 },
             )
             state = self._bump(counters, created)
-            self.stdout.write(f"  - {state}: report template `{item['name']}`")
-            report_map[item["name"]] = obj
+            self.safe_write(f"  - {state}: report template `{t_data['report_name']}`")
+            report_map[t_data["report_name"]] = obj
         return report_map
 
-    def _seed_form_templates(self, *, counters, field_map, checklist_map, flow_map, report_map):
-        self.stdout.write("Seeding PTW form templates, flow links, and field mappings...")
-        forms = [
-            {
-                "code": "ptw_hot_work",
-                "version": 1,
-                "name": "Hot Work Permit",
-                "description": "Permit template for welding, cutting, and grinding operations.",
-                "checklist_name": "Hot Work checklist",
-                "report_name": "Hot Work PTW Report",
-                "flow_links": [
-                    ("ptw_flow_checker_supervisor_checker", True),
-                    ("ptw_flow_supervisor_checker", False),
-                ],
-                "field_order": [
-                    "work_permit_number",
-                    "applicant_name",
-                    "contractor_name",
-                    "work_location",
-                    "work_description",
-                    "start_datetime",
-                    "end_datetime",
-                    "tools_required",
-                    "ppe_required",
-                    "emergency_contact",
-                    "hazard_notes",
-                ],
-            },
-            {
-                "code": "ptw_confined_space",
-                "version": 1,
-                "name": "Confined Space Permit",
-                "description": "Permit template for confined space entry and related controls.",
-                "checklist_name": "Confined Space checklist",
-                "report_name": "Confined Space PTW Report",
-                "flow_links": [
-                    ("ptw_flow_supervisor_checker", True),
-                    ("ptw_flow_checker_supervisor_checker", False),
-                ],
-                "field_order": [
-                    "work_permit_number",
-                    "applicant_name",
-                    "contractor_name",
-                    "work_location",
-                    "work_description",
-                    "start_datetime",
-                    "end_datetime",
-                    "ppe_required",
-                    "emergency_contact",
-                    "hazard_notes",
-                    "tools_required",
-                ],
-            },
-        ]
-
+    def _seed_form_templates(self, *, counters, field_map, checklist_map, flow_map, report_map, templates_data):
+        self.safe_write("Seeding PTW form templates, flow links, and field mappings...")
         required_keys = {
             "applicant_name",
             "contractor_name",
@@ -434,24 +488,46 @@ class Command(BaseCommand):
             "emergency_contact",
         }
 
-        for item in forms:
-            checklist_obj = checklist_map[item["checklist_name"]]
-            report_obj = report_map[item["report_name"]]
+        field_order = [
+            "work_permit_number",
+            "applicant_name",
+            "contractor_name",
+            "no_of_workmen",
+            "permit_validity",
+            "work_location",
+            "work_description",
+            "start_datetime",
+            "end_datetime",
+            "tools_required",
+            "ppe_required",
+            "emergency_contact",
+            "hazard_notes",
+        ]
+
+        for t_data in templates_data:
+            checklist_obj = checklist_map[t_data["checklist_name"]]
+            report_obj = report_map[t_data["report_name"]]
             form_obj, created = PTWFormTemplate.objects.update_or_create(
-                code=item["code"],
-                version=item["version"],
+                code=t_data["code"],
+                version=1,
                 defaults={
-                    "name": item["name"],
-                    "description": item["description"],
+                    "name": t_data["name"],
+                    "description": t_data["description"],
                     "checklist_template": checklist_obj,
                     "report_template": report_obj,
                     "is_active": True,
                 },
             )
             state = self._bump(counters, created)
-            self.stdout.write(f"  - {state}: form template `{item['code']}` v{item['version']}")
+            self.safe_write(f"  - {state}: form template `{t_data['code']}` v1")
 
-            for flow_code, is_default in item["flow_links"]:
+            is_confined = t_data["code"] == "ptw_confined_space"
+            flow_links = [
+                ("ptw_flow_checker_supervisor_checker", not is_confined),
+                ("ptw_flow_supervisor_checker", is_confined),
+            ]
+
+            for flow_code, is_default in flow_links:
                 flow_obj = flow_map[flow_code]
                 link_obj, link_created = PTWFormTemplateFlow.objects.update_or_create(
                     template=form_obj,
@@ -461,11 +537,14 @@ class Command(BaseCommand):
                 self._bump(counters, link_created)
                 if is_default:
                     PTWFormTemplateFlow.objects.filter(template=form_obj).exclude(pk=link_obj.pk).update(is_default=False)
-                self.stdout.write(
+                self.safe_write(
                     f"    - {'created' if link_created else 'updated'}: flow link `{flow_code}` (default={is_default})"
                 )
 
-            for order, key in enumerate(item["field_order"], start=1):
+            # Clear old field mappings to avoid unique constraint violations on sort_order
+            PTWFormTemplateField.objects.filter(template=form_obj).delete()
+
+            for order, key in enumerate(field_order, start=1):
                 field_def = field_map[key]
                 _, map_created = PTWFormTemplateField.objects.update_or_create(
                     template=form_obj,
@@ -477,6 +556,6 @@ class Command(BaseCommand):
                     },
                 )
                 self._bump(counters, map_created)
-                self.stdout.write(
+                self.safe_write(
                     f"    - {'created' if map_created else 'updated'}: field mapping `{key}` order={order}"
                 )

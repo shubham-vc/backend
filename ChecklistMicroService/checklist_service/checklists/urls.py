@@ -47,7 +47,7 @@ router.register(
     basename="safety-checklist",
 )
 # ----------------------------- PERMIT TO WORK (dynamic PTW) -----------------------------
-router.register(r"checklists", PTWChecklistTemplateViewSet, basename="ptw-checklist")
+router.register(r"ptw-checklists", PTWChecklistTemplateViewSet, basename="ptw-checklist")
 router.register(r"templates", PTWFormTemplateViewSet, basename="ptw-template")
 router.register(r"approval-flows", PTWApprovalFlowViewSet, basename="ptw-approval-flow")
 router.register(r"permits", PermitViewSet, basename="permit")

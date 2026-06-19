@@ -1104,6 +1104,12 @@ Your Team
             )
         else:
             print("UserAccessFullSerializer validation errors:", serializer.errors)
+            import json
+            try:
+                with open(r"C:\Users\hp\.gemini\antigravity-ide\brain\1423f3a7-c9d6-4b75-9ca5-bb03ef059c16\scratch\validation_errors.txt", "w") as f:
+                    json.dump(serializer.errors, f)
+            except Exception:
+                pass
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
 
